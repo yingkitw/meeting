@@ -57,6 +57,7 @@ Connect via WebSocket and send JSON messages:
 | `--redis-url` | - | Redis URL for clustering (e.g., `redis://localhost:6379`) |
 | `--jwt-secret` | - | Secret key for JWT token authentication |
 | `--webhook-url` | - | URL to POST webhook events to |
+| `--enable-logging-plugin` | - | Enable built-in plugin that logs all peer/room events |
 
 ## Features
 
@@ -76,6 +77,7 @@ Connect via WebSocket and send JSON messages:
 - **Clustering** - Redis pub/sub for multi-instance message relay via `--redis-url`
 - **JWT authentication** - Token-based room access via `--jwt-secret`
 - **Webhook events** - HTTP callbacks for peer_joined, peer_left, room_created, room_destroyed
+- **Plugin architecture** - Extensible middleware hooks for connect, disconnect, messages, join, and leave events
 - **Data channel relay** - Forward arbitrary data messages between peers
 - **Persistence** - Room passwords saved to `room_state.json` on shutdown and restored on startup
 - **Graceful shutdown** - Ctrl+C triggers clean state persistence

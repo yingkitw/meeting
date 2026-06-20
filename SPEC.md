@@ -146,6 +146,21 @@ All server messages include a `version: number` field (current: `1`).
 - Events are sent as HTTP POST with JSON body: `{ "event": "...", "payload": {...} }`
 - Events: `peer_joined`, `peer_left`, `room_created`, `room_destroyed`
 
+## Plugins
+
+The server supports a plugin / middleware architecture for extensibility. A `Plugin` trait exposes lifecycle hooks that are invoked at key points:
+
+| Hook | Trigger | Behavior |
+|------|---------|----------|
+| `on_connect` | After a peer's WebSocket is accepted | Fire for every registered plugin |
+| `on_disconnect` | After a peer's WebSocket closes | Fire for every registered plugin |
+| `on_client_message` | Before processing any client message | Fire sequentially; if any plugin returns an error, the message is rejected and an `error` is sent to the client |
+| `on_server_message` | Before sending any server message | Fire for every registered plugin |
+| `on_peer_join` | After a peer successfully joins a room | Fire for every registered plugin |
+| `on_peer_leave` | After a peer leaves a room (explicit leave, kick, breakout, return, or disconnect cleanup) | Fire for every registered plugin |
+
+Plugins are registered via `PluginRegistry::add` and installed on the server via `SignalingServer::set_plugin_registry`. The built-in `LoggingPlugin` logs all events at the `info` level and can be enabled via `--enable-logging-plugin`.
+
 ## IDs
 - Peer IDs are UUID v4 strings assigned on connection
 - Room IDs are arbitrary strings provided by the client

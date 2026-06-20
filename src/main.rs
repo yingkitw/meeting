@@ -6,6 +6,7 @@ use tokio::net::TcpListener;
 use tokio::signal;
 use tracing::{info, warn};
 use meeting::cluster::{run_cluster_subscriber, ClusterPublisher};
+use meeting::plugin::{LoggingPlugin, PluginRegistry};
 use meeting::signaling::SignalingServer;
 use meeting::tls::load_tls_config;
 use meeting::webhook::WebhookClient;
@@ -52,6 +53,9 @@ struct Cli {
 
     #[arg(long)]
     webhook_url: Option<String>,
+
+    #[arg(long, help = "Enable the built-in LoggingPlugin")]
+    enable_logging_plugin: bool,
 }
 
 #[tokio::main]
@@ -112,6 +116,12 @@ async fn main() -> std::io::Result<()> {
     }
     if cli.session_grace_period > 0 {
         info!("Session grace period set to {} seconds", cli.session_grace_period);
+    }
+    if cli.enable_logging_plugin {
+        let mut registry = PluginRegistry::new();
+        registry.add(Arc::new(LoggingPlugin));
+        server.set_plugin_registry(Arc::new(registry));
+        info!("LoggingPlugin enabled");
     }
 
     // Load persisted room passwords if available
