@@ -119,6 +119,7 @@ All server messages include a `version: number` field (current: `1`).
 - Joining a locked room returns `room is locked`
 - Sending a message exceeding `max_message_size` returns `message too large` and the connection is closed
 - Exceeding the per-IP connection rate limit causes the TCP connection to be dropped before the WebSocket handshake
+- Rooms idle for longer than `--room-idle-timeout` are automatically shut down and all peers receive `room closed: idle timeout`
 - Kicking a peer who is not in the same room returns `peer not found in room`
 - Admitting or denying a peer who is not waiting returns `peer not waiting`
 

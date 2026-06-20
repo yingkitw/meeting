@@ -41,6 +41,7 @@ pub struct SignalingServer {
     max_message_size: std::sync::atomic::AtomicUsize,
     ping_interval_secs: std::sync::atomic::AtomicUsize,
     session_grace_period_secs: std::sync::atomic::AtomicUsize,
+    room_idle_timeout_secs: std::sync::atomic::AtomicUsize,
     disconnected_sessions: Arc<tokio::sync::RwLock<std::collections::HashMap<PeerId, DisconnectedSession>>>,
     subscriptions: Arc<tokio::sync::RwLock<std::collections::HashMap<PeerId, std::collections::HashSet<PeerId>>>>,
     cluster_publisher: tokio::sync::RwLock<Option<ClusterPublisher>>,
@@ -68,6 +69,7 @@ impl SignalingServer {
             max_message_size: std::sync::atomic::AtomicUsize::new(65536),
             ping_interval_secs: std::sync::atomic::AtomicUsize::new(0),
             session_grace_period_secs: std::sync::atomic::AtomicUsize::new(0),
+            room_idle_timeout_secs: std::sync::atomic::AtomicUsize::new(0),
             disconnected_sessions: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             subscriptions: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             cluster_publisher: tokio::sync::RwLock::new(None),
@@ -127,6 +129,10 @@ impl SignalingServer {
 
     pub fn set_session_grace_period(&self, secs: usize) {
         self.session_grace_period_secs.store(secs, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn set_room_idle_timeout(&self, secs: usize) {
+        self.room_idle_timeout_secs.store(secs, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn metrics(&self) -> Arc<Metrics> {
@@ -1067,6 +1073,22 @@ impl SignalingServer {
         self.room_manager.is_moderator(room, peer).await
     }
 
+    pub async fn cleanup_idle_rooms(&self, max_idle_secs: u64) -> Vec<RoomId> {
+        self.room_manager.cleanup_idle_rooms(max_idle_secs).await
+    }
+
+    pub async fn shutdown_room(&self, room_id: &RoomId) {
+        let peers = self.room_manager.peers_in_room(room_id).await;
+        for peer in peers {
+            self.room_manager.leave(&peer).await;
+            if let Some(handle) = self.peers.read().await.get(&peer) {
+                let _ = handle.tx.send(ServerMessage::Error {
+                    message: "room closed: idle timeout".to_string(),
+                });
+            }
+        }
+    }
+
     fn role_string(role: crate::room::PeerRole) -> String {
         use crate::room::PeerRole;
         match role {
@@ -1209,6 +1231,7 @@ impl Clone for SignalingServer {
             max_message_size: std::sync::atomic::AtomicUsize::new(self.max_message_size.load(std::sync::atomic::Ordering::Relaxed)),
             ping_interval_secs: std::sync::atomic::AtomicUsize::new(self.ping_interval_secs.load(std::sync::atomic::Ordering::Relaxed)),
             session_grace_period_secs: std::sync::atomic::AtomicUsize::new(self.session_grace_period_secs.load(std::sync::atomic::Ordering::Relaxed)),
+            room_idle_timeout_secs: std::sync::atomic::AtomicUsize::new(self.room_idle_timeout_secs.load(std::sync::atomic::Ordering::Relaxed)),
             disconnected_sessions: self.disconnected_sessions.clone(),
             subscriptions: self.subscriptions.clone(),
             cluster_publisher: tokio::sync::RwLock::new(None),

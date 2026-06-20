@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::Instant;
 use tokio::sync::RwLock;
 
 pub type PeerId = String;
@@ -26,6 +27,7 @@ pub struct RoomManager {
     waiting_peer_rooms: RwLock<HashMap<PeerId, RoomId>>,
     metadata: RwLock<HashMap<RoomId, String>>,
     peer_roles: RwLock<HashMap<RoomId, HashMap<PeerId, PeerRole>>>,
+    room_activity: RwLock<HashMap<RoomId, Instant>>,
 }
 
 impl RoomManager {
@@ -52,6 +54,12 @@ impl RoomManager {
         let existing: Vec<PeerId> = entry.iter().cloned().collect();
         entry.insert(peer.clone());
         peer_rooms.insert(peer.clone(), room.clone());
+
+        // Update activity timestamp
+        {
+            let mut activity = self.room_activity.write().await;
+            activity.insert(room.clone(), Instant::now());
+        }
 
         // Assign role: first peer in room becomes moderator, others are participants
         let mut roles = self.peer_roles.write().await;
@@ -94,6 +102,11 @@ impl RoomManager {
                 metadata.remove(&room);
                 let mut roles = self.peer_roles.write().await;
                 roles.remove(&room);
+                let mut activity = self.room_activity.write().await;
+                activity.remove(&room);
+            } else {
+                let mut activity = self.room_activity.write().await;
+                activity.insert(room.clone(), Instant::now());
             }
         }
         Some(room)
@@ -118,6 +131,23 @@ impl RoomManager {
         while entry.len() > HISTORY_SIZE {
             entry.pop_front();
         }
+        let mut activity = self.room_activity.write().await;
+        activity.insert(room.clone(), Instant::now());
+    }
+
+    pub async fn cleanup_idle_rooms(&self, max_idle_secs: u64) -> Vec<RoomId> {
+        if max_idle_secs == 0 {
+            return Vec::new();
+        }
+        let activity = self.room_activity.read().await;
+        let now = Instant::now();
+        let threshold = std::time::Duration::from_secs(max_idle_secs);
+        let idle: Vec<RoomId> = activity
+            .iter()
+            .filter(|(_, ts)| now.duration_since(**ts) > threshold)
+            .map(|(room, _)| room.clone())
+            .collect();
+        idle
     }
 
     pub async fn room_history(&self, room: &RoomId) -> Vec<String> {

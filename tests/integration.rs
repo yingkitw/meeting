@@ -649,6 +649,90 @@ async fn test_connection_rate_limit_rejects_excess_connections_per_ip() {
     assert!(result.is_err(), "third connection from same IP should be rate-limited");
 }
 
+#[tokio::test]
+async fn test_room_idle_timeout_shuts_down_idle_room() {
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _http_port = http_listener.local_addr().unwrap().port();
+
+    let server = std::sync::Arc::new(meeting::signaling::SignalingServer::new());
+    server.set_room_idle_timeout(1); // 1 second idle timeout
+    let server_ws = server.clone();
+    let server_http = server.clone();
+
+    let _handle = tokio::spawn(async move {
+        let ws_task = tokio::spawn(async move {
+            loop {
+                match timeout(Duration::from_millis(500), ws_listener.accept()).await {
+                    Ok(Ok((stream, _))) => {
+                        let s = server_ws.clone();
+                        tokio::spawn(async move {
+                            s.handle_connection(stream).await;
+                        });
+                    }
+                    _ => continue,
+                }
+            }
+        });
+        let http_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = http_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let request_line = req.lines().next().unwrap_or("");
+                let _path = request_line.split_whitespace().nth(1).unwrap_or("");
+                let response: String = if request_line.starts_with("GET /health") {
+                    http_json_response(r#"{"status":"ok"}"#)
+                } else if request_line.starts_with("GET /metrics") {
+                    let body = serde_json::to_string(&server_http.metrics().snapshot()).unwrap_or_default();
+                    http_json_response(&body)
+                } else if request_line.starts_with("GET /config") {
+                    let body = serde_json::json!({
+                        "ice_servers": server_http.get_ice_servers(),
+                    });
+                    http_json_response(&body.to_string())
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        // Idle cleanup task
+        let server_idle = server.clone();
+        let idle_task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                ticker.tick().await;
+                let idle_rooms = server_idle.cleanup_idle_rooms(1).await;
+                for room in idle_rooms {
+                    server_idle.shutdown_room(&room).await;
+                }
+            }
+        });
+
+        let _ = tokio::join!(ws_task, http_task, idle_task);
+    });
+
+    // Wait for server to start
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut peer = ws_connect(ws_port).await;
+    peer.send(Message::Text(r#"{"type":"join","room":"idle-room"}"#.into())).await.unwrap();
+    let joined = recv_msg(&mut peer).await;
+    assert_eq!(joined["type"], "joined");
+
+    // Wait for idle timeout (1s timeout + 1s check interval + margin)
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    // Peer should receive room closed error
+    let err = recv_msg(&mut peer).await;
+    assert_eq!(err["type"], "error");
+    assert!(err["message"].as_str().unwrap().contains("room closed"));
+}
+
 // ============================================================================
 // Disconnect / Cleanup Tests
 // ============================================================================

@@ -74,6 +74,12 @@ struct Cli {
 
     #[arg(long, default_value = "60", help = "Connection rate limit window in seconds")]
     connection_rate_window: usize,
+
+    #[arg(long, default_value = "0", help = "Room idle timeout in seconds (0 = disabled)")]
+    room_idle_timeout: usize,
+
+    #[arg(long, default_value = "60", help = "Room idle check interval in seconds")]
+    room_idle_check_interval: usize,
 }
 
 #[tokio::main]
@@ -138,6 +144,10 @@ async fn main() -> std::io::Result<()> {
             cli.max_connections_per_ip,
         ));
         info!("Connection rate limit: {} per {} seconds per IP", cli.max_connections_per_ip, cli.connection_rate_window);
+    }
+    if cli.room_idle_timeout > 0 {
+        server.set_room_idle_timeout(cli.room_idle_timeout);
+        info!("Room idle timeout: {} seconds (check every {} seconds)", cli.room_idle_timeout, cli.room_idle_check_interval);
     }
 
     if let Some(ref jwt_secret) = cli.jwt_secret {
@@ -256,6 +266,26 @@ async fn main() -> std::io::Result<()> {
         )
     }
 
+    // Room idle timeout cleanup task
+    let idle_task = if cli.room_idle_timeout > 0 {
+        let server_idle = server.clone();
+        let timeout = cli.room_idle_timeout;
+        let interval_secs = cli.room_idle_check_interval;
+        Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(tokio::time::Duration::from_secs(interval_secs as u64));
+            loop {
+                ticker.tick().await;
+                let idle_rooms = server_idle.cleanup_idle_rooms(timeout as u64).await;
+                for room in idle_rooms {
+                    info!("Room {} idle for {} seconds — shutting down", room, timeout);
+                    server_idle.shutdown_room(&room).await;
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
     let metrics = server.metrics();
     let server_http = server.clone();
     let http_task = tokio::spawn(async move {
@@ -350,6 +380,9 @@ async fn main() -> std::io::Result<()> {
         } => {},
         _ = async {
             if let Some(t) = cluster_task { t.await.ok(); }
+        } => {},
+        _ = async {
+            if let Some(t) = idle_task { t.await.ok(); }
         } => {},
         _ = signal::ctrl_c() => {
             info!("Shutting down gracefully...");

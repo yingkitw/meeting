@@ -67,6 +67,8 @@ Connect via WebSocket and send JSON messages:
 | `--max-message-size` | `65536` | Maximum WebSocket message size in bytes (0 = unlimited) |
 | `--max-connections-per-ip` | `0` | Maximum new connections per IP per time window (0 = unlimited) |
 | `--connection-rate-window` | `60` | Connection rate limit window in seconds |
+| `--room-idle-timeout` | `0` | Room idle timeout in seconds (0 = disabled) |
+| `--room-idle-check-interval` | `60` | Room idle check interval in seconds |
 
 ## Features
 
@@ -76,6 +78,7 @@ Connect via WebSocket and send JSON messages:
 - **Rate limiting** - Per-peer message rate limiting (100/sec window)
 - **Message size limits** - Configurable maximum WebSocket payload size via `--max-message-size` (default 64KB)
 - **Connection rate limiting** - Per-IP connection rate limiting via `--max-connections-per-ip` and `--connection-rate-window` (default 60s)
+- **Room idle timeout** - Automatically shut down inactive rooms after configurable idle time via `--room-idle-timeout`
 - **Message history** - Late joiners receive up to 64 recent messages
 - **Metrics** - Atomic counters exposed via HTTP `/metrics` and `/metrics/prometheus`
 - **Admin dashboard** - HTTP endpoints to list rooms and kick peers
