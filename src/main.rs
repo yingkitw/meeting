@@ -68,6 +68,12 @@ struct Cli {
 
     #[arg(long, default_value = "65536", help = "Maximum WebSocket message size in bytes (0 = unlimited)")]
     max_message_size: usize,
+
+    #[arg(long, default_value = "0", help = "Maximum new connections per IP per time window (0 = unlimited)")]
+    max_connections_per_ip: usize,
+
+    #[arg(long, default_value = "60", help = "Connection rate limit window in seconds")]
+    connection_rate_window: usize,
 }
 
 #[tokio::main]
@@ -126,6 +132,14 @@ async fn main() -> std::io::Result<()> {
         info!("TURN servers configured: {:?}", cli.turn_url);
     }
 
+    if cli.max_connections_per_ip > 0 {
+        server.set_connection_rate_limiter(meeting::rate_limiter::ConnectionRateLimiter::new(
+            cli.connection_rate_window,
+            cli.max_connections_per_ip,
+        ));
+        info!("Connection rate limit: {} per {} seconds per IP", cli.max_connections_per_ip, cli.connection_rate_window);
+    }
+
     if let Some(ref jwt_secret) = cli.jwt_secret {
         server.auth().set_jwt_secret(jwt_secret.clone()).await;
         info!("JWT authentication enabled");
@@ -173,6 +187,12 @@ async fn main() -> std::io::Result<()> {
         let server = server.clone();
         tokio::spawn(async move {
             while let Ok((stream, peer_addr)) = ws_listener.accept().await {
+                let ip = peer_addr.ip().to_string();
+                if !server.connection_rate_limiter().allow(&ip).await {
+                    warn!("Connection from {} rejected: rate limit exceeded", peer_addr);
+                    drop(stream);
+                    continue;
+                }
                 info!("Incoming WebSocket connection from {}", peer_addr);
                 let server = server.clone();
                 tokio::spawn(async move {
@@ -193,6 +213,12 @@ async fn main() -> std::io::Result<()> {
                 let acceptor = tokio_rustls::TlsAcceptor::from(tls_config);
                 Some(tokio::spawn(async move {
                     while let Ok((stream, peer_addr)) = wss_listener.accept().await {
+                        let ip = peer_addr.ip().to_string();
+                        if !server.connection_rate_limiter().allow(&ip).await {
+                            warn!("Connection from {} rejected: rate limit exceeded", peer_addr);
+                            drop(stream);
+                            continue;
+                        }
                         info!("Incoming WSS connection from {}", peer_addr);
                         let server = server.clone();
                         let acceptor = acceptor.clone();

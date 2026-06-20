@@ -45,3 +45,38 @@ impl RateLimiter {
         buckets.remove(peer_id);
     }
 }
+
+/// Tracks connection timestamps per IP to enforce a maximum connection rate.
+#[derive(Debug, Default)]
+pub struct ConnectionRateLimiter {
+    window: Duration,
+    max: usize,
+    timestamps: Mutex<HashMap<String, Vec<Instant>>>,
+}
+
+impl ConnectionRateLimiter {
+    pub fn new(window_secs: usize, max: usize) -> Self {
+        Self {
+            window: Duration::from_secs(window_secs as u64),
+            max,
+            timestamps: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub async fn allow(&self, ip: &str) -> bool {
+        if self.max == 0 {
+            return true;
+        }
+        let mut timestamps = self.timestamps.lock().await;
+        let now = Instant::now();
+        let entries = timestamps.entry(ip.to_string()).or_default();
+        // Remove timestamps outside the window
+        entries.retain(|t| now.duration_since(*t) <= self.window);
+        if entries.len() >= self.max {
+            false
+        } else {
+            entries.push(now);
+            true
+        }
+    }
+}

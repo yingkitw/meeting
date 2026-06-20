@@ -570,6 +570,85 @@ async fn test_message_size_limit_rejects_oversized_messages() {
     assert!(err["message"].as_str().unwrap().contains("message too large"));
 }
 
+#[tokio::test]
+async fn test_connection_rate_limit_rejects_excess_connections_per_ip() {
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _http_port = http_listener.local_addr().unwrap().port();
+
+    let server = std::sync::Arc::new(meeting::signaling::SignalingServer::new());
+    server.set_connection_rate_limiter(meeting::rate_limiter::ConnectionRateLimiter::new(60, 2));
+    let server_ws = server.clone();
+    let server_http = server.clone();
+
+    let _handle = tokio::spawn(async move {
+        let ws_task = tokio::spawn(async move {
+            loop {
+                match timeout(Duration::from_millis(500), ws_listener.accept()).await {
+                    Ok(Ok((stream, peer_addr))) => {
+                        let ip = peer_addr.ip().to_string();
+                        if !server_ws.connection_rate_limiter().allow(&ip).await {
+                            drop(stream);
+                            continue;
+                        }
+                        let s = server_ws.clone();
+                        tokio::spawn(async move {
+                            s.handle_connection(stream).await;
+                        });
+                    }
+                    _ => continue,
+                }
+            }
+        });
+        let http_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = http_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let request_line = req.lines().next().unwrap_or("");
+                let _path = request_line.split_whitespace().nth(1).unwrap_or("");
+                let response: String = if request_line.starts_with("GET /health") {
+                    http_json_response(r#"{"status":"ok"}"#)
+                } else if request_line.starts_with("GET /metrics") {
+                    let body = serde_json::to_string(&server_http.metrics().snapshot()).unwrap_or_default();
+                    http_json_response(&body)
+                } else if request_line.starts_with("GET /config") {
+                    let body = serde_json::json!({
+                        "ice_servers": server_http.get_ice_servers(),
+                    });
+                    http_json_response(&body.to_string())
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        let _ = tokio::join!(ws_task, http_task);
+    });
+
+    // Wait for server to start
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // First two connections should succeed
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"rate-ip-room"}"#.into())).await.unwrap();
+    let joined_a = recv_msg(&mut peer_a).await;
+    assert_eq!(joined_a["type"], "joined");
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"rate-ip-room"}"#.into())).await.unwrap();
+    let joined_b = recv_msg(&mut peer_b).await;
+    assert_eq!(joined_b["type"], "joined");
+
+    // Third connection from same IP should be rejected (TCP dropped before WebSocket handshake)
+    let url = format!("ws://127.0.0.1:{}", ws_port);
+    let result = connect_async(&url).await;
+    assert!(result.is_err(), "third connection from same IP should be rate-limited");
+}
+
 // ============================================================================
 // Disconnect / Cleanup Tests
 // ============================================================================

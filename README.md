@@ -65,6 +65,8 @@ Connect via WebSocket and send JSON messages:
 | `--turn-username` | - | TURN server username |
 | `--turn-credential` | - | TURN server credential |
 | `--max-message-size` | `65536` | Maximum WebSocket message size in bytes (0 = unlimited) |
+| `--max-connections-per-ip` | `0` | Maximum new connections per IP per time window (0 = unlimited) |
+| `--connection-rate-window` | `60` | Connection rate limit window in seconds |
 
 ## Features
 
@@ -73,6 +75,7 @@ Connect via WebSocket and send JSON messages:
 - **Broadcast** - Send messages to all peers in a room
 - **Rate limiting** - Per-peer message rate limiting (100/sec window)
 - **Message size limits** - Configurable maximum WebSocket payload size via `--max-message-size` (default 64KB)
+- **Connection rate limiting** - Per-IP connection rate limiting via `--max-connections-per-ip` and `--connection-rate-window` (default 60s)
 - **Message history** - Late joiners receive up to 64 recent messages
 - **Metrics** - Atomic counters exposed via HTTP `/metrics` and `/metrics/prometheus`
 - **Admin dashboard** - HTTP endpoints to list rooms and kick peers

@@ -4,7 +4,7 @@ use crate::error::{Result, SignalingError};
 use crate::message::{ClientMessage, ServerMessage, PROTOCOL_VERSION};
 use crate::metrics::Metrics;
 use crate::plugin::PluginRegistry;
-use crate::rate_limiter::RateLimiter;
+use crate::rate_limiter::{ConnectionRateLimiter, RateLimiter};
 use crate::room::{PeerId, RoomId, RoomManager};
 use crate::webhook::WebhookClient;
 use futures_util::{SinkExt, StreamExt};
@@ -35,6 +35,7 @@ pub struct SignalingServer {
     peers: Arc<tokio::sync::RwLock<std::collections::HashMap<PeerId, PeerHandle>>>,
     metrics: Arc<Metrics>,
     rate_limiter: Arc<RateLimiter>,
+    connection_rate_limiter: std::sync::RwLock<Arc<ConnectionRateLimiter>>,
     auth: Arc<RoomAuth>,
     max_room_size: std::sync::atomic::AtomicUsize,
     max_message_size: std::sync::atomic::AtomicUsize,
@@ -61,6 +62,7 @@ impl SignalingServer {
             peers: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             metrics: Arc::new(Metrics::new()),
             rate_limiter: Arc::new(RateLimiter::new()),
+            connection_rate_limiter: std::sync::RwLock::new(Arc::new(ConnectionRateLimiter::new(0, 0))),
             auth: Arc::new(RoomAuth::new()),
             max_room_size: std::sync::atomic::AtomicUsize::new(0),
             max_message_size: std::sync::atomic::AtomicUsize::new(65536),
@@ -108,6 +110,15 @@ impl SignalingServer {
 
     pub fn set_max_message_size(&self, size: usize) {
         self.max_message_size.store(size, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn set_connection_rate_limiter(&self, limiter: ConnectionRateLimiter) {
+        let mut guard = self.connection_rate_limiter.write().unwrap();
+        *guard = Arc::new(limiter);
+    }
+
+    pub fn connection_rate_limiter(&self) -> Arc<ConnectionRateLimiter> {
+        self.connection_rate_limiter.read().unwrap().clone()
     }
 
     pub fn set_ping_interval(&self, secs: usize) {
@@ -1192,6 +1203,7 @@ impl Clone for SignalingServer {
             peers: self.peers.clone(),
             metrics: self.metrics.clone(),
             rate_limiter: self.rate_limiter.clone(),
+            connection_rate_limiter: std::sync::RwLock::new(self.connection_rate_limiter.read().unwrap().clone()),
             auth: self.auth.clone(),
             max_room_size: std::sync::atomic::AtomicUsize::new(self.max_room_size.load(std::sync::atomic::Ordering::Relaxed)),
             max_message_size: std::sync::atomic::AtomicUsize::new(self.max_message_size.load(std::sync::atomic::Ordering::Relaxed)),
