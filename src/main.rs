@@ -176,6 +176,20 @@ async fn main() -> std::io::Result<()> {
         None
     };
 
+    fn http_json_response(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(), body
+        )
+    }
+
+    fn http_text_response(content_type: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n{}",
+            content_type, body.len(), body
+        )
+    }
+
     let metrics = server.metrics();
     let server_http = server.clone();
     let http_task = tokio::spawn(async move {
@@ -185,48 +199,28 @@ async fn main() -> std::io::Result<()> {
             let req = String::from_utf8_lossy(&buf[..n]);
             let path = req.lines().next().unwrap_or("");
             let response: String = if path.starts_with("GET /health") {
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}".to_string()
+                http_json_response(r#"{"status":"ok"}"#)
             } else if path.starts_with("GET /metrics") {
-                let snap = metrics.snapshot();
-                let body = serde_json::to_string(&snap).unwrap_or_default();
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    body.len(),
-                    body
-                )
+                let body = serde_json::to_string(&metrics.snapshot()).unwrap_or_default();
+                http_json_response(&body)
             } else if path.starts_with("GET /config") {
-                let config = serde_json::json!({
+                let body = serde_json::json!({
                     "ice_servers": [
                         { "urls": "stun:stun.l.google.com:19302" }
                     ]
                 });
-                let body = config.to_string();
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    body.len(),
-                    body
-                )
+                http_json_response(&body.to_string())
             } else if path.starts_with("GET /metrics/prometheus") {
-                let body = metrics.to_prometheus();
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
-                    body.len(),
-                    body
-                )
+                http_text_response("text/plain; charset=utf-8", &metrics.to_prometheus())
             } else if path.starts_with("GET /admin/rooms") {
-                let rooms = server_http.all_rooms().await;
-                let body = serde_json::to_string(&rooms).unwrap_or_else(|_| "[]".to_string());
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    body.len(),
-                    body
-                )
+                let body = serde_json::to_string(&server_http.all_rooms().await).unwrap_or_else(|_| "[]".to_string());
+                http_json_response(&body)
             } else if path.starts_with("POST /admin/kick/") {
                 let parts: Vec<&str> = path.split('/').collect();
                 let peer_id = parts.get(3).copied().unwrap_or("");
                 if !peer_id.is_empty() {
                     server_http.kick_peer(&peer_id.to_string()).await;
-                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
+                    http_text_response("text/plain", "ok")
                 } else {
                     "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_string()
                 }

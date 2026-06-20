@@ -98,6 +98,29 @@ impl SignalingServer {
         self.auth.clone()
     }
 
+    async fn peer_room(&self, peer_id: &PeerId) -> Result<Option<RoomId>> {
+        let peers = self.peers.read().await;
+        let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
+        Ok(handle.room.clone())
+    }
+
+    async fn peer_room_opt(&self, peer_id: &PeerId) -> Option<RoomId> {
+        let peers = self.peers.read().await;
+        peers.get(peer_id).and_then(|h| h.room.clone())
+    }
+
+    async fn broadcast_to_room(&self, sender: &PeerId, room_id: &RoomId, msg: ServerMessage) {
+        let room_peers = self.room_manager.peers_in_room(room_id).await;
+        for other in room_peers {
+            if other != *sender
+                && self.is_subscribed(&other, sender).await
+                && let Some(handle) = self.peers.read().await.get(&other)
+            {
+                let _ = handle.tx.send(msg.clone());
+            }
+        }
+    }
+
     #[tracing::instrument(skip(self, stream), fields(peer_id))]
     pub async fn handle_connection<S>(&self, stream: S)
     where
@@ -425,25 +448,12 @@ impl SignalingServer {
                 }).await?;
             }
             ClientMessage::Broadcast { message } => {
-                let room = {
-                    let peers = self.peers.read().await;
-                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
-                    handle.room.clone()
-                };
-                if let Some(room_id) = room {
-                    let room_peers = self.room_manager.peers_in_room(&room_id).await;
+                if let Some(room_id) = self.peer_room(peer_id).await? {
                     let msg = ServerMessage::Broadcast { peer_id: peer_id.clone(), message };
                     let json = serde_json::to_string(&msg).unwrap_or_default();
                     self.room_manager.store_message(&room_id, json).await;
                     self.maybe_publish_to_cluster(&room_id, &msg).await;
-                    for other in room_peers {
-                        if other != *peer_id
-                            && self.is_subscribed(&other, peer_id).await
-                            && let Some(handle) = self.peers.read().await.get(&other)
-                        {
-                            let _ = handle.tx.send(msg.clone());
-                        }
-                    }
+                    self.broadcast_to_room(peer_id, &room_id, msg).await;
                 }
             }
             ClientMessage::DataChannel { target, data } => {
@@ -468,12 +478,7 @@ impl SignalingServer {
                 self.handle_reconnect(peer_id, tx, reconnect_peer_id, session_token).await;
             }
             ClientMessage::Breakout { name } => {
-                let current_room = {
-                    let peers = self.peers.read().await;
-                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
-                    handle.room.clone()
-                };
-                if let Some(room_id) = current_room {
+                if let Some(room_id) = self.peer_room(peer_id).await? {
                     let breakout_room = format!("{}#{}", room_id, name);
                     self.room_manager.set_parent(breakout_room.clone(), room_id.clone()).await;
 
@@ -517,12 +522,7 @@ impl SignalingServer {
                 }
             }
             ClientMessage::Return => {
-                let current_room = {
-                    let peers = self.peers.read().await;
-                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
-                    handle.room.clone()
-                };
-                if let Some(room_id) = current_room {
+                if let Some(room_id) = self.peer_room(peer_id).await? {
                     let parent_room = self.room_manager.parent_of(&room_id).await;
                     if let Some(parent) = parent_room {
                         // Leave breakout room
@@ -570,12 +570,7 @@ impl SignalingServer {
                 }
             }
             ClientMessage::Lock => {
-                let room = {
-                    let peers = self.peers.read().await;
-                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
-                    handle.room.clone()
-                };
-                if let Some(room_id) = room {
+                if let Some(room_id) = self.peer_room(peer_id).await? {
                     self.room_manager.lock_room(&room_id).await;
                     let room_peers = self.room_manager.peers_in_room(&room_id).await;
                     for other in room_peers {
@@ -588,12 +583,7 @@ impl SignalingServer {
                 }
             }
             ClientMessage::Unlock => {
-                let room = {
-                    let peers = self.peers.read().await;
-                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
-                    handle.room.clone()
-                };
-                if let Some(room_id) = room {
+                if let Some(room_id) = self.peer_room(peer_id).await? {
                     self.room_manager.unlock_room(&room_id).await;
                     let room_peers = self.room_manager.peers_in_room(&room_id).await;
                     for other in room_peers {
@@ -606,25 +596,12 @@ impl SignalingServer {
                 }
             }
             ClientMessage::E2EEKey { key } => {
-                let room = {
-                    let peers = self.peers.read().await;
-                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
-                    handle.room.clone()
-                };
-                if let Some(room_id) = room {
-                    let room_peers = self.room_manager.peers_in_room(&room_id).await;
+                if let Some(room_id) = self.peer_room(peer_id).await? {
                     let msg = ServerMessage::E2EEKey { peer_id: peer_id.clone(), key };
                     let json = serde_json::to_string(&msg).unwrap_or_default();
                     self.room_manager.store_message(&room_id, json).await;
                     self.maybe_publish_to_cluster(&room_id, &msg).await;
-                    for other in room_peers {
-                        if other != *peer_id
-                            && self.is_subscribed(&other, peer_id).await
-                            && let Some(handle) = self.peers.read().await.get(&other)
-                        {
-                            let _ = handle.tx.send(msg.clone());
-                        }
-                    }
+                    self.broadcast_to_room(peer_id, &room_id, msg).await;
                 }
             }
             ClientMessage::Subscribe { peer_id: target } => {
@@ -638,112 +615,37 @@ impl SignalingServer {
                 }
             }
             ClientMessage::Speaking { active } => {
-                let room = {
-                    let peers = self.peers.read().await;
-                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
-                    handle.room.clone()
-                };
-                if let Some(room_id) = room {
-                    let room_peers = self.room_manager.peers_in_room(&room_id).await;
-                    let msg = ServerMessage::Speaking { peer_id: peer_id.clone(), active };
-                    for other in room_peers {
-                        if other != *peer_id
-                            && self.is_subscribed(&other, peer_id).await
-                            && let Some(handle) = self.peers.read().await.get(&other)
-                        {
-                            let _ = handle.tx.send(msg.clone());
-                        }
-                    }
+                if let Some(room_id) = self.peer_room(peer_id).await? {
+                    self.broadcast_to_room(peer_id, &room_id, ServerMessage::Speaking { peer_id: peer_id.clone(), active }).await;
                 }
             }
             ClientMessage::ScreenShare { active } => {
-                let room = {
-                    let peers = self.peers.read().await;
-                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
-                    handle.room.clone()
-                };
-                if let Some(room_id) = room {
-                    let room_peers = self.room_manager.peers_in_room(&room_id).await;
-                    let msg = ServerMessage::ScreenShare { peer_id: peer_id.clone(), active };
-                    for other in room_peers {
-                        if other != *peer_id
-                            && self.is_subscribed(&other, peer_id).await
-                            && let Some(handle) = self.peers.read().await.get(&other)
-                        {
-                            let _ = handle.tx.send(msg.clone());
-                        }
-                    }
+                if let Some(room_id) = self.peer_room(peer_id).await? {
+                    self.broadcast_to_room(peer_id, &room_id, ServerMessage::ScreenShare { peer_id: peer_id.clone(), active }).await;
                 }
             }
             ClientMessage::RaiseHand { active } => {
-                let room = {
-                    let peers = self.peers.read().await;
-                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
-                    handle.room.clone()
-                };
-                if let Some(room_id) = room {
-                    let room_peers = self.room_manager.peers_in_room(&room_id).await;
-                    let msg = ServerMessage::RaiseHand { peer_id: peer_id.clone(), active };
-                    for other in room_peers {
-                        if other != *peer_id
-                            && self.is_subscribed(&other, peer_id).await
-                            && let Some(handle) = self.peers.read().await.get(&other)
-                        {
-                            let _ = handle.tx.send(msg.clone());
-                        }
-                    }
+                if let Some(room_id) = self.peer_room(peer_id).await? {
+                    self.broadcast_to_room(peer_id, &room_id, ServerMessage::RaiseHand { peer_id: peer_id.clone(), active }).await;
                 }
             }
             ClientMessage::Reaction { emoji } => {
-                let room = {
-                    let peers = self.peers.read().await;
-                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
-                    handle.room.clone()
-                };
-                if let Some(room_id) = room {
-                    let room_peers = self.room_manager.peers_in_room(&room_id).await;
-                    let msg = ServerMessage::Reaction { peer_id: peer_id.clone(), emoji };
-                    for other in room_peers {
-                        if other != *peer_id
-                            && self.is_subscribed(&other, peer_id).await
-                            && let Some(handle) = self.peers.read().await.get(&other)
-                        {
-                            let _ = handle.tx.send(msg.clone());
-                        }
-                    }
+                if let Some(room_id) = self.peer_room(peer_id).await? {
+                    self.broadcast_to_room(peer_id, &room_id, ServerMessage::Reaction { peer_id: peer_id.clone(), emoji }).await;
                 }
             }
             ClientMessage::Presence { display_name, role, avatar } => {
-                let room = {
-                    let peers = self.peers.read().await;
-                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
-                    handle.room.clone()
-                };
-                if let Some(room_id) = room {
-                    let room_peers = self.room_manager.peers_in_room(&room_id).await;
-                    let msg = ServerMessage::Presence {
+                if let Some(room_id) = self.peer_room(peer_id).await? {
+                    self.broadcast_to_room(peer_id, &room_id, ServerMessage::Presence {
                         peer_id: peer_id.clone(),
                         display_name,
                         role,
                         avatar,
-                    };
-                    for other in room_peers {
-                        if other != *peer_id
-                            && self.is_subscribed(&other, peer_id).await
-                            && let Some(handle) = self.peers.read().await.get(&other)
-                        {
-                            let _ = handle.tx.send(msg.clone());
-                        }
-                    }
+                    }).await;
                 }
             }
             ClientMessage::Kick { peer_id: target } => {
-                let room = {
-                    let peers = self.peers.read().await;
-                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
-                    handle.room.clone()
-                };
-                if let Some(room_id) = room {
+                if let Some(room_id) = self.peer_room(peer_id).await? {
                     // Verify target is in the same room
                     let room_peers = self.room_manager.peers_in_room(&room_id).await;
                     if !room_peers.contains(&target) {
@@ -797,12 +699,7 @@ impl SignalingServer {
                 }
             }
             ClientMessage::Lobby { enabled } => {
-                let room = {
-                    let peers = self.peers.read().await;
-                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
-                    handle.room.clone()
-                };
-                if let Some(room_id) = room {
+                if let Some(room_id) = self.peer_room(peer_id).await? {
                     if enabled {
                         self.room_manager.enable_lobby(&room_id).await;
                     } else {
@@ -811,12 +708,7 @@ impl SignalingServer {
                 }
             }
             ClientMessage::Admit { peer_id: target } => {
-                let room = {
-                    let peers = self.peers.read().await;
-                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
-                    handle.room.clone()
-                };
-                if let Some(room_id) = room {
+                if let Some(room_id) = self.peer_room(peer_id).await? {
                     if !self.room_manager.is_waiting(&room_id, &target).await {
                         let _ = tx.send(ServerMessage::Error {
                             message: format!("peer not waiting: {}", target),
@@ -865,20 +757,15 @@ impl SignalingServer {
 
                     // Replay history
                     let history = self.room_manager.room_history(&room_id).await;
-                    if !history.is_empty() {
-                        if let Some(handle) = self.peers.read().await.get(&target) {
-                            let _ = handle.tx.send(ServerMessage::History { messages: history });
-                        }
+                    if !history.is_empty()
+                        && let Some(handle) = self.peers.read().await.get(&target)
+                    {
+                        let _ = handle.tx.send(ServerMessage::History { messages: history });
                     }
                 }
             }
             ClientMessage::Deny { peer_id: target } => {
-                let room = {
-                    let peers = self.peers.read().await;
-                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
-                    handle.room.clone()
-                };
-                if let Some(room_id) = room {
+                if let Some(room_id) = self.peer_room(peer_id).await? {
                     if !self.room_manager.is_waiting(&room_id, &target).await {
                         let _ = tx.send(ServerMessage::Error {
                             message: format!("peer not waiting: {}", target),
@@ -989,13 +876,7 @@ impl SignalingServer {
 
     #[tracing::instrument(skip(self, msg), fields(%peer_id, %target))]
     async fn store_and_forward(&self, peer_id: &PeerId, target: PeerId, msg: ServerMessage) -> Result<()> {
-        let room = {
-            let peers = self.peers.read().await;
-            let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
-            handle.room.clone()
-        };
-
-        if let Some(room_id) = room {
+        if let Some(room_id) = self.peer_room(peer_id).await? {
             let json = serde_json::to_string(&msg).unwrap_or_default();
             self.room_manager.store_message(&room_id, json).await;
             self.maybe_publish_to_cluster(&room_id, &msg).await;
@@ -1045,16 +926,7 @@ impl SignalingServer {
     }
 
     async fn delayed_cleanup_peer(&self, peer_id: &PeerId, grace_secs: usize) {
-        let room = {
-            let peers = self.peers.read().await;
-            if let Some(handle) = peers.get(peer_id) {
-                handle.room.clone()
-            } else {
-                None
-            }
-        };
-
-        if let Some(room_id) = room {
+        if let Some(room_id) = self.peer_room_opt(peer_id).await {
             let token = {
                 let peers = self.peers.read().await;
                 if let Some(handle) = peers.get(peer_id) {
@@ -1095,35 +967,18 @@ impl SignalingServer {
         }
     }
 
-    async fn finalize_cleanup(&self, peer_id: &PeerId, _room: &RoomId) {
-        // Check if reconnect happened (session removed means reconnect succeeded)
-        {
-            let sessions = self.disconnected_sessions.read().await;
-            if !sessions.contains_key(peer_id) {
-                return;
-            }
-        }
-
-        {
-            let mut sessions = self.disconnected_sessions.write().await;
-            sessions.remove(peer_id);
-        }
-
-        let room = self.room_manager.leave(peer_id).await;
-        if room.is_none() {
-            self.room_manager.leave_waiting(peer_id).await;
-        }
-        if let Some(room) = room {
-            let room_peers = self.room_manager.peers_in_room(&room).await;
+    async fn notify_peer_left(&self, peer_id: &PeerId, room: Option<RoomId>) {
+        if let Some(room_id) = room {
+            let room_peers = self.room_manager.peers_in_room(&room_id).await;
             let is_empty = room_peers.is_empty();
             if is_empty {
                 self.metrics.room_destroyed();
             }
             let guard = self.webhook.read().await;
             if let Some(ref wh) = *guard {
-                wh.peer_left(&room, peer_id).await;
+                wh.peer_left(&room_id, peer_id).await;
                 if is_empty {
-                    wh.room_destroyed(&room).await;
+                    wh.room_destroyed(&room_id).await;
                 }
             }
             let peers = self.peers.read().await;
@@ -1146,6 +1001,27 @@ impl SignalingServer {
         }
     }
 
+    async fn finalize_cleanup(&self, peer_id: &PeerId, _room: &RoomId) {
+        // Check if reconnect happened (session removed means reconnect succeeded)
+        {
+            let sessions = self.disconnected_sessions.read().await;
+            if !sessions.contains_key(peer_id) {
+                return;
+            }
+        }
+
+        {
+            let mut sessions = self.disconnected_sessions.write().await;
+            sessions.remove(peer_id);
+        }
+
+        let room = self.room_manager.leave(peer_id).await;
+        if room.is_none() {
+            self.room_manager.leave_waiting(peer_id).await;
+        }
+        self.notify_peer_left(peer_id, room).await;
+    }
+
     async fn cleanup_peer(&self, peer_id: &PeerId) {
         let mut peers = self.peers.write().await;
         let room = self.room_manager.remove_peer(peer_id).await;
@@ -1156,37 +1032,7 @@ impl SignalingServer {
             self.room_manager.leave_waiting(peer_id).await;
         }
 
-        if let Some(room) = room {
-            let room_peers = self.room_manager.peers_in_room(&room).await;
-            let is_empty = room_peers.is_empty();
-            if is_empty {
-                self.metrics.room_destroyed();
-            }
-            let guard = self.webhook.read().await;
-            if let Some(ref wh) = *guard {
-                wh.peer_left(&room, peer_id).await;
-                if is_empty {
-                    wh.room_destroyed(&room).await;
-                }
-            }
-            let peers = self.peers.read().await;
-            for other in room_peers {
-                if let Some(handle) = peers.get(&other) {
-                    let _ = handle
-                        .tx
-                        .send(ServerMessage::PeerLeft {
-                            peer_id: peer_id.clone(),
-                        });
-                }
-            }
-        }
-        {
-            let mut subs = self.subscriptions.write().await;
-            subs.remove(peer_id);
-            for (_, set) in subs.iter_mut() {
-                set.remove(peer_id);
-            }
-        }
+        self.notify_peer_left(peer_id, room).await;
     }
 }
 

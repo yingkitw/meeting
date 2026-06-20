@@ -730,7 +730,7 @@ async fn test_jwt_token_rejected_without_token() {
                 }
             }
         });
-        tokio::join!(ws_task, http_task);
+        let _ = tokio::join!(ws_task, http_task);
     });
 
     let mut peer = ws_connect(ws_port).await;
@@ -791,7 +791,7 @@ async fn test_reconnect_restores_session() {
                 }
             }
         });
-        tokio::join!(ws_task, http_task);
+        let _ = tokio::join!(ws_task, http_task);
     });
 
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -883,7 +883,7 @@ async fn test_reconnect_with_invalid_token_fails() {
                 }
             }
         });
-        tokio::join!(ws_task, http_task);
+        let _ = tokio::join!(ws_task, http_task);
     });
 
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -956,7 +956,7 @@ async fn test_grace_period_expires_triggers_peer_left() {
                 }
             }
         });
-        tokio::join!(ws_task, http_task);
+        let _ = tokio::join!(ws_task, http_task);
     });
 
     tokio::time::sleep(Duration::from_millis(100)).await;
