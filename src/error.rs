@@ -10,6 +10,10 @@ pub enum SignalingError {
     Json(#[from] serde_json::Error),
     #[error("send error")]
     SendError,
+    #[error("protocol version mismatch: expected {expected}, got {got}")]
+    VersionMismatch { expected: u32, got: u32 },
+    #[error("serialization error: {0}")]
+    Serialization(serde_json::Error),
 }
 
 pub type Result<T> = std::result::Result<T, SignalingError>;

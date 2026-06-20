@@ -13,7 +13,7 @@ async fn start_test_server() -> (tokio::task::JoinHandle<()>, u16, u16) {
     let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_port = http_listener.local_addr().unwrap().port();
 
-    let server = std::sync::Arc::new(webrtc_server::signaling::SignalingServer::new());
+    let server = std::sync::Arc::new(meeting::signaling::SignalingServer::new());
 
     let handle = tokio::spawn(async move {
         let ws_task = tokio::spawn(async move {
@@ -60,6 +60,29 @@ async fn start_test_server() -> (tokio::task::JoinHandle<()>, u16, u16) {
     tokio::time::sleep(Duration::from_millis(100)).await;
     (handle, ws_port, http_port)
 }
+
+async fn ws_connect(port: u16) -> WebSocketStream<MaybeTlsStream<TcpStream>> {
+    let url = format!("ws://127.0.0.1:{}", port);
+    let (ws, _) = connect_async(&url).await.unwrap();
+    ws
+}
+
+fn parse_json(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).expect("valid JSON")
+}
+
+async fn recv_msg(ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> serde_json::Value {
+    let msg = timeout(Duration::from_secs(2), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    parse_json(msg.to_text().unwrap())
+}
+
+// ============================================================================
+// HTTP Endpoint Tests
+// ============================================================================
 
 #[tokio::test]
 async fn test_health_endpoint() {
@@ -111,59 +134,940 @@ async fn test_metrics_endpoint() {
     assert!(response.contains("200 OK"));
 }
 
-async fn ws_connect(port: u16) -> WebSocketStream<MaybeTlsStream<TcpStream>> {
-    let url = format!("ws://127.0.0.1:{}", port);
-    let (ws, _) = connect_async(&url).await.unwrap();
-    ws
+// ============================================================================
+// Room Join / Leave Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_join_receives_joined_event() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer = ws_connect(ws_port).await;
+
+    peer.send(Message::Text(r#"{"type":"join","room":"room1"}"#.into())).await.unwrap();
+    let msg = recv_msg(&mut peer).await;
+    assert_eq!(msg["type"], "joined");
+    assert_eq!(msg["room"], "room1");
+    assert!(msg["peers"].as_array().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn test_websocket_join_and_peer_notification() {
+async fn test_peer_joined_broadcast() {
     let (_handle, ws_port, _http_port) = start_test_server().await;
-
     let mut peer_a = ws_connect(ws_port).await;
     let mut peer_b = ws_connect(ws_port).await;
 
-    peer_a.send(Message::Text(r#"{"type":"join","room":"test-room"}"#.into())).await.unwrap();
-    let msg = timeout(Duration::from_secs(2), peer_a.next()).await.unwrap().unwrap().unwrap();
-    assert!(msg.to_text().unwrap().contains("joined"));
+    peer_a.send(Message::Text(r#"{"type":"join","room":"room2"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_a).await; // joined
 
-    peer_b.send(Message::Text(r#"{"type":"join","room":"test-room"}"#.into())).await.unwrap();
-    let msg = timeout(Duration::from_secs(2), peer_b.next()).await.unwrap().unwrap().unwrap();
-    let text = msg.to_text().unwrap();
-    assert!(text.contains("joined"));
+    peer_b.send(Message::Text(r#"{"type":"join","room":"room2"}"#.into())).await.unwrap();
+    let b_joined = recv_msg(&mut peer_b).await;
+    assert_eq!(b_joined["type"], "joined");
+    assert_eq!(b_joined["peers"].as_array().unwrap().len(), 1);
 
-    let msg = timeout(Duration::from_secs(2), peer_a.next()).await.unwrap().unwrap().unwrap();
-    assert!(msg.to_text().unwrap().contains("peer-joined"));
+    let a_peer_joined = recv_msg(&mut peer_a).await;
+    assert_eq!(a_peer_joined["type"], "peer-joined");
+    assert_eq!(a_peer_joined["peer_id"], b_joined["peer_id"]);
 }
 
 #[tokio::test]
-async fn test_offer_to_unknown_peer() {
+async fn test_leave_broadcasts_peer_left() {
     let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
 
+    peer_a.send(Message::Text(r#"{"type":"join","room":"room3"}"#.into())).await.unwrap();
+    let _a_joined = recv_msg(&mut peer_a).await;
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"room3"}"#.into())).await.unwrap();
+    let b_joined = recv_msg(&mut peer_b).await;
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    peer_b.send(Message::Text(r#"{"type":"leave"}"#.into())).await.unwrap();
+    let left = recv_msg(&mut peer_a).await;
+    assert_eq!(left["type"], "peer-left");
+    assert_eq!(left["peer_id"], b_joined["peer_id"]);
+}
+
+// ============================================================================
+// Room Isolation Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_room_isolation() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"room-a"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_a).await;
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"room-b"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_b).await;
+
+    // peer_a should NOT receive peer-joined since peer_b is in a different room
+    let result = timeout(Duration::from_millis(300), peer_a.next()).await;
+    assert!(result.is_err(), "peer_a should not receive any message from room-b");
+}
+
+// ============================================================================
+// Message Forwarding Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_offer_forwarded_to_target() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"fwd-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"fwd-room"}"#.into())).await.unwrap();
+    let b_joined = recv_msg(&mut peer_b).await;
+    let peer_b_id = b_joined["peer_id"].as_str().unwrap().to_string();
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    peer_a.send(Message::Text(
+        format!(r#"{{"type":"offer","sdp":"v=0","target":"{}"}}"#, peer_b_id).into()
+    )).await.unwrap();
+
+    let offer = recv_msg(&mut peer_b).await;
+    assert_eq!(offer["type"], "offer");
+    assert_eq!(offer["sdp"], "v=0");
+    assert_eq!(offer["peer_id"], peer_a_id);
+}
+
+#[tokio::test]
+async fn test_answer_forwarded_to_target() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"ans-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"ans-room"}"#.into())).await.unwrap();
+    let b_joined = recv_msg(&mut peer_b).await;
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+    peer_b.send(Message::Text(
+        format!(r#"{{"type":"answer","sdp":"v=0","target":"{}"}}"#, peer_a_id).into()
+    )).await.unwrap();
+
+    let answer = recv_msg(&mut peer_a).await;
+    assert_eq!(answer["type"], "answer");
+    assert_eq!(answer["peer_id"], b_joined["peer_id"]);
+}
+
+#[tokio::test]
+async fn test_ice_forwarded_to_target() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"ice-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"ice-room"}"#.into())).await.unwrap();
+    let b_joined = recv_msg(&mut peer_b).await;
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let peer_b_id = b_joined["peer_id"].as_str().unwrap().to_string();
+    peer_a.send(Message::Text(
+        format!(r#"{{"type":"ice","candidate":"c1","target":"{}"}}"#, peer_b_id).into()
+    )).await.unwrap();
+
+    let ice = recv_msg(&mut peer_b).await;
+    assert_eq!(ice["type"], "ice");
+    assert_eq!(ice["candidate"], "c1");
+    assert_eq!(ice["peer_id"], a_joined["peer_id"]);
+}
+
+#[tokio::test]
+async fn test_offer_to_unknown_peer_returns_error() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
     let mut peer = ws_connect(ws_port).await;
-    peer.send(Message::Text(r#"{"type":"join","room":"offer-room"}"#.into())).await.unwrap();
-    let _ = timeout(Duration::from_secs(2), peer.next()).await;
+
+    peer.send(Message::Text(r#"{"type":"join","room":"err-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer).await;
 
     peer.send(Message::Text(r#"{"type":"offer","sdp":"v=0","target":"nonexistent"}"#.into())).await.unwrap();
-    let msg = timeout(Duration::from_secs(2), peer.next()).await.unwrap().unwrap().unwrap();
-    assert!(msg.to_text().unwrap().contains("error"));
+    let err = recv_msg(&mut peer).await;
+    assert_eq!(err["type"], "error");
+}
+
+// ============================================================================
+// Authentication Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_password_room_creation_and_rejection() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"secret","password":"secret123"}"#.into())).await.unwrap();
+    let msg = recv_msg(&mut peer_a).await;
+    assert_eq!(msg["type"], "joined");
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"secret"}"#.into())).await.unwrap();
+    let err = recv_msg(&mut peer_b).await;
+    assert_eq!(err["type"], "error");
+    assert!(err["message"].as_str().unwrap().contains("unauthorized"));
 }
 
 #[tokio::test]
-async fn test_room_password_auth() {
+async fn test_password_room_authorized_join() {
     let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"secret2","password":"pass"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_a).await;
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"secret2","password":"pass"}"#.into())).await.unwrap();
+    let msg = recv_msg(&mut peer_b).await;
+    assert_eq!(msg["type"], "joined");
+}
+
+// ============================================================================
+// Message History Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_message_history_replayed_to_late_joiner() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"hist-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+
+    let peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+    // Send an offer that gets stored as history
+    peer_a.send(Message::Text(
+        format!(r#"{{"type":"offer","sdp":"hist-sdp","target":"{}"}}"#, peer_a_id).into()
+    )).await.unwrap();
+    let _ = recv_msg(&mut peer_a).await; // receive own forwarded offer
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // New peer joins and should receive history
+    let mut peer_b = ws_connect(ws_port).await;
+    peer_b.send(Message::Text(r#"{"type":"join","room":"hist-room"}"#.into())).await.unwrap();
+    let b_joined = recv_msg(&mut peer_b).await;
+    assert_eq!(b_joined["type"], "joined");
+
+    let history = recv_msg(&mut peer_b).await;
+    assert_eq!(history["type"], "history");
+    let messages = history["messages"].as_array().unwrap();
+    assert!(!messages.is_empty());
+    let first = parse_json(messages[0].as_str().unwrap());
+    assert_eq!(first["type"], "offer");
+    assert_eq!(first["sdp"], "hist-sdp");
+}
+
+// ============================================================================
+// Rate Limiting Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_rate_limiting_triggers_error() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer = ws_connect(ws_port).await;
+
+    peer.send(Message::Text(r#"{"type":"join","room":"rate-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer).await;
+
+    // Send 150 messages in rapid succession to exceed the 100/sec limit
+    for i in 0..150 {
+        let msg = format!(r#"{{"type":"offer","sdp":"{}","target":"nobody"}}"#, i);
+        let _ = peer.send(Message::Text(msg.into())).await;
+    }
+
+    // Collect responses; at least one should be a rate limit error
+    let mut found_rate_limit = false;
+    for _ in 0..150 {
+        match timeout(Duration::from_millis(100), peer.next()).await {
+            Ok(Some(Ok(msg))) => {
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(msg.to_text().unwrap_or("")) {
+                    if json["message"].as_str().unwrap_or("").contains("rate limited") {
+                        found_rate_limit = true;
+                        break;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    assert!(found_rate_limit, "expected at least one rate limit error");
+}
+
+// ============================================================================
+// Error Handling Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_malformed_json_returns_error() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer = ws_connect(ws_port).await;
+
+    peer.send(Message::Text(r#"this is not json"#.into())).await.unwrap();
+    let err = recv_msg(&mut peer).await;
+    assert_eq!(err["type"], "error");
+}
+
+#[tokio::test]
+async fn test_unknown_message_type_returns_error() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer = ws_connect(ws_port).await;
+
+    peer.send(Message::Text(r#"{"type":"unknown"}"#.into())).await.unwrap();
+    let err = recv_msg(&mut peer).await;
+    assert_eq!(err["type"], "error");
+}
+
+// ============================================================================
+// Disconnect / Cleanup Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_disconnect_broadcasts_peer_left() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"dc-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_a).await;
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"dc-room"}"#.into())).await.unwrap();
+    let b_joined = recv_msg(&mut peer_b).await;
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    // Drop peer_b (disconnect without explicit leave)
+    drop(peer_b);
+
+    let left = recv_msg(&mut peer_a).await;
+    assert_eq!(left["type"], "peer-left");
+    assert_eq!(left["peer_id"], b_joined["peer_id"]);
+}
+
+// ============================================================================
+// Combined Flow Test
+// ============================================================================
+
+#[tokio::test]
+async fn test_full_signaling_flow() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    // A joins
+    peer_a.send(Message::Text(r#"{"type":"join","room":"flow-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    // B joins
+    peer_b.send(Message::Text(r#"{"type":"join","room":"flow-room"}"#.into())).await.unwrap();
+    let b_joined = recv_msg(&mut peer_b).await;
+    let peer_b_id = b_joined["peer_id"].as_str().unwrap().to_string();
+
+    // A gets peer-joined for B
+    let pj = recv_msg(&mut peer_a).await;
+    assert_eq!(pj["type"], "peer-joined");
+    assert_eq!(pj["peer_id"], peer_b_id);
+
+    // A sends offer to B
+    peer_a.send(Message::Text(
+        format!(r#"{{"type":"offer","sdp":"offer-sdp","target":"{}"}}"#, peer_b_id).into()
+    )).await.unwrap();
+    let offer = recv_msg(&mut peer_b).await;
+    assert_eq!(offer["type"], "offer");
+    assert_eq!(offer["sdp"], "offer-sdp");
+    assert_eq!(offer["peer_id"], peer_a_id);
+
+    // B sends answer to A
+    peer_b.send(Message::Text(
+        format!(r#"{{"type":"answer","sdp":"answer-sdp","target":"{}"}}"#, peer_a_id).into()
+    )).await.unwrap();
+    let answer = recv_msg(&mut peer_a).await;
+    assert_eq!(answer["type"], "answer");
+    assert_eq!(answer["sdp"], "answer-sdp");
+    assert_eq!(answer["peer_id"], peer_b_id);
+
+    // A sends ICE to B
+    peer_a.send(Message::Text(
+        format!(r#"{{"type":"ice","candidate":"ice-a","target":"{}"}}"#, peer_b_id).into()
+    )).await.unwrap();
+    let ice = recv_msg(&mut peer_b).await;
+    assert_eq!(ice["type"], "ice");
+    assert_eq!(ice["candidate"], "ice-a");
+    assert_eq!(ice["peer_id"], peer_a_id);
+
+    // B leaves
+    peer_b.send(Message::Text(r#"{"type":"leave"}"#.into())).await.unwrap();
+    let left = recv_msg(&mut peer_a).await;
+    assert_eq!(left["type"], "peer-left");
+    assert_eq!(left["peer_id"], peer_b_id);
+}
+
+// ============================================================================
+// Broadcast Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_broadcast_forwarded_to_room_peers() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"bc-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"bc-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_b).await;
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    peer_a.send(Message::Text(r#"{"type":"broadcast","message":"hello all"}"#.into())).await.unwrap();
+
+    let bc = recv_msg(&mut peer_b).await;
+    assert_eq!(bc["type"], "broadcast");
+    assert_eq!(bc["message"], "hello all");
+    assert_eq!(bc["peer_id"], peer_a_id);
+}
+
+// ============================================================================
+// Room Size Limit Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_room_size_limit_rejects_excess_peers() {
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _http_port = http_listener.local_addr().unwrap().port();
+
+    let server = std::sync::Arc::new(meeting::signaling::SignalingServer::new());
+    server.set_max_room_size(2);
+
+    let handle = tokio::spawn(async move {
+        let ws_task = tokio::spawn(async move {
+            loop {
+                match timeout(Duration::from_millis(500), ws_listener.accept()).await {
+                    Ok(Ok((stream, _))) => {
+                        let s = server.clone();
+                        tokio::spawn(async move {
+                            s.handle_connection(stream).await;
+                        });
+                    }
+                    _ => continue,
+                }
+            }
+        });
+
+        let http_task = tokio::spawn(async move {
+            loop {
+                match timeout(Duration::from_millis(500), http_listener.accept()).await {
+                    Ok(Ok((mut stream, _))) => {
+                        let mut buf = [0u8; 1024];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req.lines().next().unwrap_or("");
+                        let response: String = if path.starts_with("GET /health") {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+                        };
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    }
+                    _ => continue,
+                }
+            }
+        });
+
+        tokio::try_join!(ws_task, http_task).ok();
+    });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+    let mut peer_c = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"limit-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_a).await;
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"limit-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_b).await;
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    peer_c.send(Message::Text(r#"{"type":"join","room":"limit-room"}"#.into())).await.unwrap();
+    let err = recv_msg(&mut peer_c).await;
+    assert_eq!(err["type"], "error");
+    assert!(err["message"].as_str().unwrap().contains("room full"));
+
+    drop(handle);
+}
+
+// ============================================================================
+// API Versioning Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_version_present_in_server_messages() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer = ws_connect(ws_port).await;
+
+    peer.send(Message::Text(r#"{"type":"join","room":"ver-room"}"#.into())).await.unwrap();
+    let msg = recv_msg(&mut peer).await;
+    assert_eq!(msg["type"], "joined");
+    assert_eq!(msg["version"], 1);
+}
+
+#[tokio::test]
+async fn test_version_mismatch_rejected() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer = ws_connect(ws_port).await;
+
+    peer.send(Message::Text(r#"{"type":"join","room":"ver-room","version":999}"#.into())).await.unwrap();
+    let err = recv_msg(&mut peer).await;
+    assert_eq!(err["type"], "error");
+    assert!(err["message"].as_str().unwrap().contains("version mismatch"));
+}
+
+#[tokio::test]
+async fn test_missing_version_defaults_to_current() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer = ws_connect(ws_port).await;
+
+    // No version field - should default to 1 and succeed
+    peer.send(Message::Text(r#"{"type":"join","room":"ver-room2"}"#.into())).await.unwrap();
+    let msg = recv_msg(&mut peer).await;
+    assert_eq!(msg["type"], "joined");
+}
+
+// ============================================================================
+// Data Channel Relay Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_data_channel_forwarded_to_target() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"dc-room"}"#.into())).await.unwrap();
+    let joined = recv_msg(&mut peer_a).await;
+    let peer_a_id = joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"dc-room"}"#.into())).await.unwrap();
+    let joined_b = recv_msg(&mut peer_b).await;
+    let peer_b_id = joined_b["peer_id"].as_str().unwrap().to_string();
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    peer_a.send(Message::Text(
+        format!(r#"{{"type":"data-channel","target":"{}","data":"hello"}}"#, peer_b_id).into()
+    )).await.unwrap();
+
+    let dc = recv_msg(&mut peer_b).await;
+    assert_eq!(dc["type"], "data-channel");
+    assert_eq!(dc["data"], "hello");
+    assert_eq!(dc["peer_id"], peer_a_id);
+}
+
+// ============================================================================
+// JWT Authentication Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_jwt_token_rejected_without_token() {
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _http_port = http_listener.local_addr().unwrap().port();
+
+    let server = std::sync::Arc::new(meeting::signaling::SignalingServer::new());
+    server.auth().set_jwt_secret("test-secret".to_string()).await;
+
+    let s = server.clone();
+    let handle = tokio::spawn(async move {
+        let ws_task = tokio::spawn(async move {
+            loop {
+                match timeout(Duration::from_millis(500), ws_listener.accept()).await {
+                    Ok(Ok((stream, _))) => {
+                        let s = s.clone();
+                        tokio::spawn(async move {
+                            s.handle_connection(stream).await;
+                        });
+                    }
+                    _ => continue,
+                }
+            }
+        });
+        let http_task = tokio::spawn(async move {
+            loop {
+                match timeout(Duration::from_millis(500), http_listener.accept()).await {
+                    Ok(Ok((mut stream, _))) => {
+                        let mut buf = [0u8; 1024];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req.lines().next().unwrap_or("");
+                        let response: String = if path.starts_with("GET /health") {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+                        };
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    }
+                    _ => continue,
+                }
+            }
+        });
+        tokio::join!(ws_task, http_task);
+    });
+
+    let mut peer = ws_connect(ws_port).await;
+    peer.send(Message::Text(r#"{"type":"join","room":"jwt-room"}"#.into())).await.unwrap();
+    let err = recv_msg(&mut peer).await;
+    assert_eq!(err["type"], "error");
+    assert!(err["message"].as_str().unwrap().contains("unauthorized"));
+
+    drop(handle);
+}
+
+// ============================================================================
+// Session Reconnection Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_reconnect_restores_session() {
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _http_port = http_listener.local_addr().unwrap().port();
+
+    let server = std::sync::Arc::new(meeting::signaling::SignalingServer::new());
+    server.set_session_grace_period(5);
+
+    let s = server.clone();
+    let handle = tokio::spawn(async move {
+        let ws_task = tokio::spawn(async move {
+            loop {
+                match timeout(Duration::from_millis(500), ws_listener.accept()).await {
+                    Ok(Ok((stream, _))) => {
+                        let s = s.clone();
+                        tokio::spawn(async move {
+                            s.handle_connection(stream).await;
+                        });
+                    }
+                    _ => continue,
+                }
+            }
+        });
+        let http_task = tokio::spawn(async move {
+            loop {
+                match timeout(Duration::from_millis(500), http_listener.accept()).await {
+                    Ok(Ok((mut stream, _))) => {
+                        let mut buf = [0u8; 1024];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req.lines().next().unwrap_or("");
+                        let response: String = if path.starts_with("GET /health") {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+                        };
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    }
+                    _ => continue,
+                }
+            }
+        });
+        tokio::join!(ws_task, http_task);
+    });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
 
     let mut peer_a = ws_connect(ws_port).await;
     let mut peer_b = ws_connect(ws_port).await;
 
-    peer_a.send(Message::Text(r#"{"type":"join","room":"secret-room","password":"secret123"}"#.into())).await.unwrap();
-    let msg = timeout(Duration::from_secs(2), peer_a.next()).await.unwrap().unwrap().unwrap();
-    assert!(msg.to_text().unwrap().contains("joined"));
+    let welcome_a = recv_msg(&mut peer_a).await;
+    assert_eq!(welcome_a["type"], "welcome");
+    let peer_a_id = welcome_a["peer_id"].as_str().unwrap().to_string();
+    let session_token = welcome_a["session_token"].as_str().unwrap().to_string();
 
-    peer_b.send(Message::Text(r#"{"type":"join","room":"secret-room"}"#.into())).await.unwrap();
-    let msg = timeout(Duration::from_secs(2), peer_b.next()).await.unwrap().unwrap().unwrap();
-    let text = msg.to_text().unwrap();
-    assert!(text.contains("error"));
-    assert!(text.contains("unauthorized"));
+    let welcome_b = recv_msg(&mut peer_b).await;
+    assert_eq!(welcome_b["type"], "welcome");
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"recon-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_a).await;
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"recon-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_b).await;
+    let _ = recv_msg(&mut peer_a).await;
+
+    drop(peer_a);
+
+    let result = timeout(Duration::from_millis(300), peer_b.next()).await;
+    assert!(result.is_err(), "peer-left should be delayed during grace period");
+
+    let mut peer_a2 = ws_connect(ws_port).await;
+    let _ = recv_msg(&mut peer_a2).await;
+
+    peer_a2.send(Message::Text(
+        format!(r#"{{"type":"reconnect","peer_id":"{}","session_token":"{}"}}"#, peer_a_id, session_token).into()
+    )).await.unwrap();
+
+    let recon = recv_msg(&mut peer_a2).await;
+    assert_eq!(recon["type"], "reconnected");
+    assert_eq!(recon["room"], "recon-room");
+    assert_eq!(recon["peer_id"], peer_a_id);
+
+    let pr = recv_msg(&mut peer_b).await;
+    assert_eq!(pr["type"], "peer-reconnected");
+    assert_eq!(pr["peer_id"], peer_a_id);
+
+    drop(handle);
+}
+
+#[tokio::test]
+async fn test_reconnect_with_invalid_token_fails() {
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _http_port = http_listener.local_addr().unwrap().port();
+
+    let server = std::sync::Arc::new(meeting::signaling::SignalingServer::new());
+    server.set_session_grace_period(5);
+
+    let s = server.clone();
+    let handle = tokio::spawn(async move {
+        let ws_task = tokio::spawn(async move {
+            loop {
+                match timeout(Duration::from_millis(500), ws_listener.accept()).await {
+                    Ok(Ok((stream, _))) => {
+                        let s = s.clone();
+                        tokio::spawn(async move {
+                            s.handle_connection(stream).await;
+                        });
+                    }
+                    _ => continue,
+                }
+            }
+        });
+        let http_task = tokio::spawn(async move {
+            loop {
+                match timeout(Duration::from_millis(500), http_listener.accept()).await {
+                    Ok(Ok((mut stream, _))) => {
+                        let mut buf = [0u8; 1024];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req.lines().next().unwrap_or("");
+                        let response: String = if path.starts_with("GET /health") {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+                        };
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    }
+                    _ => continue,
+                }
+            }
+        });
+        tokio::join!(ws_task, http_task);
+    });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut peer = ws_connect(ws_port).await;
+    let welcome = recv_msg(&mut peer).await;
+    let peer_id = welcome["peer_id"].as_str().unwrap().to_string();
+
+    peer.send(Message::Text(r#"{"type":"join","room":"bad-token-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer).await;
+
+    drop(peer);
+
+    let mut peer2 = ws_connect(ws_port).await;
+    let _ = recv_msg(&mut peer2).await;
+
+    peer2.send(Message::Text(
+        format!(r#"{{"type":"reconnect","peer_id":"{}","session_token":"bad-token"}}"#, peer_id).into()
+    )).await.unwrap();
+
+    let err = recv_msg(&mut peer2).await;
+    assert_eq!(err["type"], "error");
+    assert!(err["message"].as_str().unwrap().contains("invalid session token"));
+
+    drop(handle);
+}
+
+#[tokio::test]
+async fn test_grace_period_expires_triggers_peer_left() {
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _http_port = http_listener.local_addr().unwrap().port();
+
+    let server = std::sync::Arc::new(meeting::signaling::SignalingServer::new());
+    server.set_session_grace_period(1);
+
+    let s = server.clone();
+    let handle = tokio::spawn(async move {
+        let ws_task = tokio::spawn(async move {
+            loop {
+                match timeout(Duration::from_millis(500), ws_listener.accept()).await {
+                    Ok(Ok((stream, _))) => {
+                        let s = s.clone();
+                        tokio::spawn(async move {
+                            s.handle_connection(stream).await;
+                        });
+                    }
+                    _ => continue,
+                }
+            }
+        });
+        let http_task = tokio::spawn(async move {
+            loop {
+                match timeout(Duration::from_millis(500), http_listener.accept()).await {
+                    Ok(Ok((mut stream, _))) => {
+                        let mut buf = [0u8; 1024];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req.lines().next().unwrap_or("");
+                        let response: String = if path.starts_with("GET /health") {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+                        };
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    }
+                    _ => continue,
+                }
+            }
+        });
+        tokio::join!(ws_task, http_task);
+    });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    let _ = recv_msg(&mut peer_a).await;
+    let welcome_b = recv_msg(&mut peer_b).await;
+    let peer_b_id = welcome_b["peer_id"].as_str().unwrap().to_string();
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"expire-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_a).await;
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"expire-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_b).await;
+    let _ = recv_msg(&mut peer_a).await;
+
+    drop(peer_a);
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let left = recv_msg(&mut peer_b).await;
+    assert_eq!(left["type"], "peer-left");
+
+    drop(handle);
+}
+
+// ============================================================================
+// Breakout Room Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_breakout_room_isolation() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"main-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"main-room"}"#.into())).await.unwrap();
+    let b_joined = recv_msg(&mut peer_b).await;
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    // A creates a breakout room
+    peer_a.send(Message::Text(r#"{"type":"breakout","name":"sub1"}"#.into())).await.unwrap();
+
+    // B should see peer-left for A
+    let left = recv_msg(&mut peer_b).await;
+    assert_eq!(left["type"], "peer-left");
+    assert_eq!(left["peer_id"], peer_a_id);
+
+    // A should get joined confirmation for breakout
+    let joined = recv_msg(&mut peer_a).await;
+    assert_eq!(joined["type"], "joined");
+    assert_eq!(joined["room"], "main-room#sub1");
+
+    // A sends broadcast in breakout — B in main room should NOT receive it
+    peer_a.send(Message::Text(r#"{"type":"broadcast","message":"hello breakout"}"#.into())).await.unwrap();
+    let result = timeout(Duration::from_millis(300), peer_b.next()).await;
+    assert!(result.is_err(), "peer_b should not receive breakout broadcast");
+}
+
+#[tokio::test]
+async fn test_return_to_parent_room() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"parent-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"parent-room"}"#.into())).await.unwrap();
+    let b_joined = recv_msg(&mut peer_b).await;
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    // A goes to breakout
+    peer_a.send(Message::Text(r#"{"type":"breakout","name":"sub"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_b).await; // peer-left
+    let _ = recv_msg(&mut peer_a).await; // joined breakout
+
+    // A returns to parent
+    peer_a.send(Message::Text(r#"{"type":"return"}"#.into())).await.unwrap();
+
+    // A should get joined confirmation for parent room with B listed
+    let joined = recv_msg(&mut peer_a).await;
+    assert_eq!(joined["type"], "joined");
+    assert_eq!(joined["room"], "parent-room");
+    let peers = joined["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0], b_joined["peer_id"]);
+
+    // B should see peer-joined for A
+    let pj = recv_msg(&mut peer_b).await;
+    assert_eq!(pj["type"], "peer-joined");
+    assert_eq!(pj["peer_id"], peer_a_id);
+}
+
+#[tokio::test]
+async fn test_return_without_breakout_returns_error() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer = ws_connect(ws_port).await;
+
+    peer.send(Message::Text(r#"{"type":"join","room":"plain-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer).await; // joined
+
+    peer.send(Message::Text(r#"{"type":"return"}"#.into())).await.unwrap();
+    let err = recv_msg(&mut peer).await;
+    assert_eq!(err["type"], "error");
+    assert!(err["message"].as_str().unwrap().contains("not in a breakout room"));
 }

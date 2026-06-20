@@ -1,39 +1,128 @@
+use clap::Parser;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::signal;
 use tracing::{info, warn};
-use webrtc_server::signaling::SignalingServer;
-use webrtc_server::tls::load_tls_config;
+use meeting::cluster::{run_cluster_subscriber, ClusterPublisher};
+use meeting::signaling::SignalingServer;
+use meeting::tls::load_tls_config;
+use meeting::webhook::WebhookClient;
 
-const STATE_FILE: &str = "room_state.json";
+#[derive(Parser, Debug)]
+#[command(name = "meeting")]
+#[command(about = "A WebRTC signaling server")]
+struct Cli {
+    #[arg(long, default_value = "0.0.0.0:8080")]
+    ws_addr: String,
+
+    #[arg(long, default_value = "0.0.0.0:8081")]
+    http_addr: String,
+
+    #[arg(long)]
+    wss_addr: Option<String>,
+
+    #[arg(long)]
+    tls_cert: Option<String>,
+
+    #[arg(long)]
+    tls_key: Option<String>,
+
+    #[arg(long, default_value = "room_state.json")]
+    state_file: String,
+
+    #[arg(long, default_value = "0")]
+    max_room_size: usize,
+
+    #[arg(long, default_value = "0")]
+    ping_interval: usize,
+
+    #[arg(long, default_value = "0")]
+    session_grace_period: usize,
+
+    #[arg(long, default_value = "pretty")]
+    log_format: String,
+
+    #[arg(long)]
+    redis_url: Option<String>,
+
+    #[arg(long)]
+    jwt_secret: Option<String>,
+
+    #[arg(long)]
+    webhook_url: Option<String>,
+}
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+    let cli = Cli::parse();
+
+    let log_format = cli.log_format.clone();
+
+    // OpenTelemetry tracer
+    use opentelemetry::trace::TracerProvider;
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, Layer};
+    let otlp_provider = opentelemetry_sdk::trace::TracerProvider::builder()
+        .with_simple_exporter(opentelemetry_stdout::SpanExporter::default())
+        .build();
+    let otlp_tracer = otlp_provider.tracer("meeting");
+    let telemetry = tracing_opentelemetry::layer().with_tracer(otlp_tracer);
+
+    let env_filter = tracing_subscriber::EnvFilter::from_default_env();
+    let fmt_layer = if log_format == "json" {
+        tracing_subscriber::fmt::layer().json().boxed()
+    } else {
+        tracing_subscriber::fmt::layer().boxed()
+    };
+
+    tracing_subscriber::registry()
+        .with(env_filter)
+        .with(telemetry)
+        .with(fmt_layer)
         .init();
 
-    let ws_addr = std::env::var("WS_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
-    let ws_listener = TcpListener::bind(&ws_addr).await?;
-    info!("WebRTC signaling server listening on ws://{}", ws_addr);
+    let ws_listener = TcpListener::bind(&cli.ws_addr).await?;
+    info!("WebSocket server listening on ws://{}", cli.ws_addr);
 
-    let http_addr = std::env::var("HTTP_ADDR").unwrap_or_else(|_| "0.0.0.0:8081".to_string());
-    let http_listener = TcpListener::bind(&http_addr).await?;
-    info!("HTTP health check listening on http://{}", http_addr);
+    let http_listener = TcpListener::bind(&cli.http_addr).await?;
+    info!("HTTP server listening on http://{}", cli.http_addr);
 
     let server = Arc::new(SignalingServer::new());
+    server.set_max_room_size(cli.max_room_size);
+    server.set_ping_interval(cli.ping_interval);
+    server.set_session_grace_period(cli.session_grace_period);
+    if let Some(ref jwt_secret) = cli.jwt_secret {
+        server.auth().set_jwt_secret(jwt_secret.clone()).await;
+        info!("JWT authentication enabled");
+    }
+    if let Some(ref webhook_url) = cli.webhook_url {
+        server.set_webhook(WebhookClient::new(webhook_url.clone())).await;
+        info!("Webhook configured for URL: {}", webhook_url);
+    }
+    if let Some(ref redis_url) = cli.redis_url {
+        server.set_cluster_publisher(ClusterPublisher::new(redis_url.clone())).await;
+        info!("Cluster publisher configured for Redis at {}", redis_url);
+    }
+    if cli.max_room_size > 0 {
+        info!("Max room size set to {}", cli.max_room_size);
+    }
+    if cli.ping_interval > 0 {
+        info!("WebSocket ping interval set to {} seconds", cli.ping_interval);
+    }
+    if cli.session_grace_period > 0 {
+        info!("Session grace period set to {} seconds", cli.session_grace_period);
+    }
 
     // Load persisted room passwords if available
-    if Path::new(STATE_FILE).exists() {
-        match tokio::fs::read_to_string(STATE_FILE).await {
+    if Path::new(&cli.state_file).exists() {
+        match tokio::fs::read_to_string(&cli.state_file).await {
             Ok(content) => {
                 if let Ok(map) = serde_json::from_str::<std::collections::HashMap<String, String>>(&content) {
                     for (room, password) in &map {
                         server.auth().set_password(room.clone(), password.clone()).await;
                     }
-                    info!("Restored {} room passwords from {}", map.len(), STATE_FILE);
+                    info!("Restored {} room passwords from {}", map.len(), cli.state_file);
                 }
             }
             Err(e) => warn!("Failed to load room state: {}", e),
@@ -54,12 +143,9 @@ async fn main() -> std::io::Result<()> {
     };
 
     // Optional WSS listener
-    let wss_task = if let (Ok(cert), Ok(key)) = (
-        std::env::var("TLS_CERT"),
-        std::env::var("TLS_KEY"),
-    ) {
-        if let Some(tls_config) = load_tls_config(&cert, &key) {
-            let wss_addr = std::env::var("WSS_ADDR").unwrap_or_else(|_| "0.0.0.0:8443".to_string());
+    let wss_task = if let (Some(cert), Some(key)) = (&cli.tls_cert, &cli.tls_key) {
+        if let Some(tls_config) = load_tls_config(cert, key) {
+            let wss_addr = cli.wss_addr.unwrap_or_else(|| "0.0.0.0:8443".to_string());
             let wss_listener = TcpListener::bind(&wss_addr).await.ok();
             if let Some(wss_listener) = wss_listener {
                 info!("WSS listener on wss://{}", wss_addr);
@@ -91,6 +177,7 @@ async fn main() -> std::io::Result<()> {
     };
 
     let metrics = server.metrics();
+    let server_http = server.clone();
     let http_task = tokio::spawn(async move {
         while let Ok((mut stream, _)) = http_listener.accept().await {
             let mut buf = [0u8; 2048];
@@ -119,6 +206,30 @@ async fn main() -> std::io::Result<()> {
                     body.len(),
                     body
                 )
+            } else if path.starts_with("GET /metrics/prometheus") {
+                let body = metrics.to_prometheus();
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            } else if path.starts_with("GET /admin/rooms") {
+                let rooms = server_http.all_rooms().await;
+                let body = serde_json::to_string(&rooms).unwrap_or_else(|_| "[]".to_string());
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            } else if path.starts_with("POST /admin/kick/") {
+                let parts: Vec<&str> = path.split('/').collect();
+                let peer_id = parts.get(3).copied().unwrap_or("");
+                if !peer_id.is_empty() {
+                    server_http.kick_peer(&peer_id.to_string()).await;
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
+                } else {
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_string()
+                }
             } else {
                 "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
             };
@@ -126,11 +237,24 @@ async fn main() -> std::io::Result<()> {
         }
     });
 
+    let cluster_task = if let Some(ref redis_url) = cli.redis_url {
+        let redis_url = redis_url.clone();
+        let server = server.clone();
+        Some(tokio::spawn(async move {
+            run_cluster_subscriber(redis_url, server).await;
+        }))
+    } else {
+        None
+    };
+
     tokio::select! {
         _ = ws_task => {},
         _ = http_task => {},
         _ = async {
             if let Some(t) = wss_task { t.await.ok(); }
+        } => {},
+        _ = async {
+            if let Some(t) = cluster_task { t.await.ok(); }
         } => {},
         _ = signal::ctrl_c() => {
             info!("Shutting down gracefully...");
@@ -140,10 +264,10 @@ async fn main() -> std::io::Result<()> {
     // Persist room passwords on shutdown
     let map: std::collections::HashMap<String, String> = server.auth().all_passwords().await;
     if let Ok(json) = serde_json::to_string(&map) {
-        if let Err(e) = tokio::fs::write(STATE_FILE, json).await {
+        if let Err(e) = tokio::fs::write(&cli.state_file, json).await {
             warn!("Failed to persist room state: {}", e);
         } else {
-            info!("Persisted {} room passwords to {}", map.len(), STATE_FILE);
+            info!("Persisted {} room passwords to {}", map.len(), cli.state_file);
         }
     }
 

@@ -1,9 +1,11 @@
 use crate::auth::RoomAuth;
+use crate::cluster::ClusterPublisher;
 use crate::error::{Result, SignalingError};
-use crate::message::{ClientMessage, ServerMessage};
+use crate::message::{ClientMessage, ServerMessage, PROTOCOL_VERSION};
 use crate::metrics::Metrics;
 use crate::rate_limiter::RateLimiter;
 use crate::room::{PeerId, RoomId, RoomManager};
+use crate::webhook::WebhookClient;
 use futures_util::{SinkExt, StreamExt};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -18,6 +20,13 @@ pub struct PeerHandle {
     pub _peer_id: PeerId,
     pub room: Option<RoomId>,
     pub tx: UnboundedSender<ServerMessage>,
+    pub session_token: String,
+}
+
+#[derive(Debug, Clone)]
+struct DisconnectedSession {
+    room: RoomId,
+    session_token: String,
 }
 
 pub struct SignalingServer {
@@ -26,6 +35,12 @@ pub struct SignalingServer {
     metrics: Arc<Metrics>,
     rate_limiter: Arc<RateLimiter>,
     auth: Arc<RoomAuth>,
+    max_room_size: std::sync::atomic::AtomicUsize,
+    ping_interval_secs: std::sync::atomic::AtomicUsize,
+    session_grace_period_secs: std::sync::atomic::AtomicUsize,
+    disconnected_sessions: Arc<tokio::sync::RwLock<std::collections::HashMap<PeerId, DisconnectedSession>>>,
+    cluster_publisher: tokio::sync::RwLock<Option<ClusterPublisher>>,
+    webhook: tokio::sync::RwLock<Option<WebhookClient>>,
 }
 
 impl SignalingServer {
@@ -36,7 +51,35 @@ impl SignalingServer {
             metrics: Arc::new(Metrics::new()),
             rate_limiter: Arc::new(RateLimiter::new()),
             auth: Arc::new(RoomAuth::new()),
+            max_room_size: std::sync::atomic::AtomicUsize::new(0),
+            ping_interval_secs: std::sync::atomic::AtomicUsize::new(0),
+            session_grace_period_secs: std::sync::atomic::AtomicUsize::new(0),
+            disconnected_sessions: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            cluster_publisher: tokio::sync::RwLock::new(None),
+            webhook: tokio::sync::RwLock::new(None),
         }
+    }
+
+    pub async fn set_webhook(&self, webhook: WebhookClient) {
+        let mut guard = self.webhook.write().await;
+        *guard = Some(webhook);
+    }
+
+    pub async fn set_cluster_publisher(&self, publisher: ClusterPublisher) {
+        let mut guard = self.cluster_publisher.write().await;
+        *guard = Some(publisher);
+    }
+
+    pub fn set_max_room_size(&self, size: usize) {
+        self.max_room_size.store(size, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn set_ping_interval(&self, secs: usize) {
+        self.ping_interval_secs.store(secs, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn set_session_grace_period(&self, secs: usize) {
+        self.session_grace_period_secs.store(secs, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn metrics(&self) -> Arc<Metrics> {
@@ -47,6 +90,7 @@ impl SignalingServer {
         self.auth.clone()
     }
 
+    #[tracing::instrument(skip(self, stream), fields(peer_id))]
     pub async fn handle_connection<S>(&self, stream: S)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -60,6 +104,7 @@ impl SignalingServer {
         };
 
         let peer_id = Uuid::new_v4().to_string();
+        let session_token = Uuid::new_v4().to_string();
         info!("Peer connected: {}", peer_id);
         self.metrics.peer_connected();
 
@@ -72,22 +117,37 @@ impl SignalingServer {
                     _peer_id: peer_id.clone(),
                     room: None,
                     tx: tx.clone(),
+                    session_token: session_token.clone(),
                 },
             );
         }
 
-        let result = self.run_peer_loop(peer_id.clone(), ws_stream, rx, tx).await;
+        let grace = self.session_grace_period_secs.load(std::sync::atomic::Ordering::Relaxed);
+        if grace > 0 {
+            let _ = tx.send(ServerMessage::Welcome {
+                peer_id: peer_id.clone(),
+                session_token: session_token.clone(),
+            });
+        }
+
+        let result = self.run_peer_loop(peer_id.clone(), ws_stream, rx, tx.clone()).await;
         if let Err(e) = result {
             warn!("Peer {} loop ended: {}", peer_id, e);
         }
 
         // Cleanup
-        self.cleanup_peer(&peer_id).await;
+        let grace = self.session_grace_period_secs.load(std::sync::atomic::Ordering::Relaxed);
+        if grace > 0 {
+            self.delayed_cleanup_peer(&peer_id, grace).await;
+        } else {
+            self.cleanup_peer(&peer_id).await;
+        }
         self.rate_limiter.remove_peer(&peer_id).await;
         self.metrics.peer_disconnected();
         info!("Peer disconnected: {}", peer_id);
     }
 
+    #[tracing::instrument(skip(self, ws_stream, rx, tx), fields(%peer_id))]
     async fn run_peer_loop<S>(
         &self,
         peer_id: PeerId,
@@ -99,6 +159,13 @@ impl SignalingServer {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (mut write, mut read) = ws_stream.split();
+
+        let ping_secs = self.ping_interval_secs.load(std::sync::atomic::Ordering::Relaxed);
+        let mut ping_interval = if ping_secs > 0 {
+            Some(tokio::time::interval(tokio::time::Duration::from_secs(ping_secs as u64)))
+        } else {
+            None
+        };
 
         loop {
             tokio::select! {
@@ -132,8 +199,9 @@ impl SignalingServer {
                 }
                 msg = rx.recv() => {
                     match msg {
+                        Some(ServerMessage::Kick { .. }) => break,
                         Some(server_msg) => {
-                            let json = serde_json::to_string(&server_msg)?;
+                            let json = Self::serialize_message(&server_msg)?;
                             self.metrics.message_sent();
                             if let Err(e) = write.send(Message::Text(json.into())).await {
                                 return Err(SignalingError::WebSocket(e));
@@ -142,38 +210,88 @@ impl SignalingServer {
                         None => break,
                     }
                 }
+                _ = async {
+                    if let Some(ref mut interval) = ping_interval {
+                        interval.tick().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if let Err(e) = write.send(Message::Ping(vec![].into())).await {
+                        return Err(SignalingError::WebSocket(e));
+                    }
+                }
             }
         }
 
         Ok(())
     }
 
+    fn serialize_message(msg: &ServerMessage) -> Result<String> {
+        let mut value = serde_json::to_value(msg).map_err(SignalingError::Serialization)?;
+        if let serde_json::Value::Object(ref mut map) = value {
+            map.insert("version".to_string(), serde_json::json!(PROTOCOL_VERSION));
+        }
+        serde_json::to_string(&value).map_err(SignalingError::Serialization)
+    }
+
+    #[tracing::instrument(skip(self, tx, text), fields(%peer_id))]
     async fn handle_client_message(
         &self,
         peer_id: &PeerId,
         tx: &UnboundedSender<ServerMessage>,
         text: &str,
     ) -> Result<()> {
-        let msg: ClientMessage = serde_json::from_str(text)?;
+        let value: serde_json::Value = serde_json::from_str(text)?;
+        let version = value
+            .get("version")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1) as u32;
+        if version != PROTOCOL_VERSION {
+            return Err(SignalingError::VersionMismatch {
+                expected: PROTOCOL_VERSION,
+                got: version,
+            });
+        }
+        let msg: ClientMessage = serde_json::from_value(value)?;
 
         match msg {
-            ClientMessage::Join { room, password } => {
+            ClientMessage::Join { room, password, token } => {
                 // Set password if room is new and password is provided
                 let is_new = !self.auth.room_has_password(&room).await;
                 if is_new && password.is_some() {
                     self.auth.set_password(room.clone(), password.clone().unwrap()).await;
                 }
 
-                if !self.auth.is_authorized(&room, password.as_deref()).await {
+                if !self.auth.is_authorized(&room, password.as_deref(), token.as_deref()).await {
                     let _ = tx.send(ServerMessage::Error {
                         message: "unauthorized: incorrect room password".to_string(),
                     });
                     return Ok(());
                 }
 
+                let max_size = self.max_room_size.load(std::sync::atomic::Ordering::Relaxed);
+                if max_size > 0 {
+                    let current_size = self.room_manager.room_size(&room).await;
+                    if current_size >= max_size {
+                        let _ = tx.send(ServerMessage::Error {
+                            message: format!("room full: maximum {} peers", max_size),
+                        });
+                        return Ok(());
+                    }
+                }
+
                 let existing = self.room_manager.join(peer_id.clone(), room.clone()).await;
                 if is_new {
                     self.metrics.room_created();
+                    let guard = self.webhook.read().await;
+                    if let Some(ref wh) = *guard {
+                        wh.room_created(&room).await;
+                    }
+                }
+                let guard = self.webhook.read().await;
+                if let Some(ref wh) = *guard {
+                    wh.peer_joined(&room, peer_id).await;
                 }
 
                 // Update peer handle with room info
@@ -246,11 +364,232 @@ impl SignalingServer {
                     peer_id: peer_id.clone(),
                 }).await?;
             }
+            ClientMessage::Broadcast { message } => {
+                let room = {
+                    let peers = self.peers.read().await;
+                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
+                    handle.room.clone()
+                };
+                if let Some(room_id) = room {
+                    let room_peers = self.room_manager.peers_in_room(&room_id).await;
+                    let msg = ServerMessage::Broadcast { peer_id: peer_id.clone(), message };
+                    let json = serde_json::to_string(&msg).unwrap_or_default();
+                    self.room_manager.store_message(&room_id, json).await;
+                    self.maybe_publish_to_cluster(&room_id, &msg).await;
+                    for other in room_peers {
+                        if other != *peer_id {
+                            if let Some(handle) = self.peers.read().await.get(&other) {
+                                let _ = handle.tx.send(msg.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            ClientMessage::DataChannel { target, data } => {
+                self.store_and_forward(peer_id, target, ServerMessage::DataChannel {
+                    data,
+                    peer_id: peer_id.clone(),
+                }).await?;
+            }
+            ClientMessage::Reconnect { peer_id: reconnect_peer_id, session_token } => {
+                self.handle_reconnect(&peer_id, &tx, reconnect_peer_id, session_token).await;
+            }
+            ClientMessage::Breakout { name } => {
+                let current_room = {
+                    let peers = self.peers.read().await;
+                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
+                    handle.room.clone()
+                };
+                if let Some(room_id) = current_room {
+                    let breakout_room = format!("{}#{}", room_id, name);
+                    self.room_manager.set_parent(breakout_room.clone(), room_id.clone()).await;
+
+                    // Leave current room
+                    self.room_manager.leave(peer_id).await;
+                    {
+                        let mut peers = self.peers.write().await;
+                        if let Some(handle) = peers.get_mut(peer_id) {
+                            handle.room = None;
+                        }
+                    }
+                    let room_peers = self.room_manager.peers_in_room(&room_id).await;
+                    for other in room_peers {
+                        if let Some(handle) = self.peers.read().await.get(&other) {
+                            let _ = handle.tx.send(ServerMessage::PeerLeft {
+                                peer_id: peer_id.clone(),
+                            });
+                        }
+                    }
+
+                    // Join breakout room
+                    let existing = self.room_manager.join(peer_id.clone(), breakout_room.clone()).await;
+                    {
+                        let mut peers = self.peers.write().await;
+                        if let Some(handle) = peers.get_mut(peer_id) {
+                            handle.room = Some(breakout_room.clone());
+                        }
+                    }
+                    for other in &existing {
+                        if let Some(handle) = self.peers.read().await.get(other) {
+                            let _ = handle.tx.send(ServerMessage::PeerJoined {
+                                peer_id: peer_id.clone(),
+                            });
+                        }
+                    }
+                    let _ = tx.send(ServerMessage::Joined {
+                        peer_id: peer_id.clone(),
+                        room: breakout_room,
+                        peers: existing,
+                    });
+                }
+            }
+            ClientMessage::Return => {
+                let current_room = {
+                    let peers = self.peers.read().await;
+                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
+                    handle.room.clone()
+                };
+                if let Some(room_id) = current_room {
+                    let parent_room = self.room_manager.parent_of(&room_id).await;
+                    if let Some(parent) = parent_room {
+                        // Leave breakout room
+                        self.room_manager.leave(peer_id).await;
+                        {
+                            let mut peers = self.peers.write().await;
+                            if let Some(handle) = peers.get_mut(peer_id) {
+                                handle.room = None;
+                            }
+                        }
+                        let room_peers = self.room_manager.peers_in_room(&room_id).await;
+                        for other in room_peers {
+                            if let Some(handle) = self.peers.read().await.get(&other) {
+                                let _ = handle.tx.send(ServerMessage::PeerLeft {
+                                    peer_id: peer_id.clone(),
+                                });
+                            }
+                        }
+
+                        // Join parent room
+                        let existing = self.room_manager.join(peer_id.clone(), parent.clone()).await;
+                        {
+                            let mut peers = self.peers.write().await;
+                            if let Some(handle) = peers.get_mut(peer_id) {
+                                handle.room = Some(parent.clone());
+                            }
+                        }
+                        for other in &existing {
+                            if let Some(handle) = self.peers.read().await.get(other) {
+                                let _ = handle.tx.send(ServerMessage::PeerJoined {
+                                    peer_id: peer_id.clone(),
+                                });
+                            }
+                        }
+                        let _ = tx.send(ServerMessage::Joined {
+                            peer_id: peer_id.clone(),
+                            room: parent,
+                            peers: existing,
+                        });
+                    } else {
+                        let _ = tx.send(ServerMessage::Error {
+                            message: "not in a breakout room".to_string(),
+                        });
+                    }
+                }
+            }
         }
 
         Ok(())
     }
 
+    async fn handle_reconnect(
+        &self,
+        new_peer_id: &PeerId,
+        tx: &UnboundedSender<ServerMessage>,
+        old_peer_id: PeerId,
+        token: String,
+    ) {
+        let session = {
+            let sessions = self.disconnected_sessions.read().await;
+            sessions.get(&old_peer_id).cloned()
+        };
+
+        if let Some(session) = session {
+            if session.session_token != token {
+                let _ = tx.send(ServerMessage::Error {
+                    message: "invalid session token".to_string(),
+                });
+                return;
+            }
+
+            // Remove from disconnected sessions
+            {
+                let mut sessions = self.disconnected_sessions.write().await;
+                sessions.remove(&old_peer_id);
+            }
+
+            // Remove the stale new peer placeholder
+            {
+                let mut peers = self.peers.write().await;
+                peers.remove(new_peer_id);
+            }
+
+            // Replace the old peer's handle with the new connection
+            {
+                let mut peers = self.peers.write().await;
+                if let Some(handle) = peers.get_mut(&old_peer_id) {
+                    handle.tx = tx.clone();
+                } else {
+                    // Old handle is gone; re-insert
+                    peers.insert(
+                        old_peer_id.clone(),
+                        PeerHandle {
+                            _peer_id: old_peer_id.clone(),
+                            room: Some(session.room.clone()),
+                            tx: tx.clone(),
+                            session_token: token.clone(),
+                        },
+                    );
+                }
+            }
+
+            let room_peers = self.room_manager.peers_in_room(&session.room).await;
+            let other_peers: Vec<String> = room_peers.iter().filter(|p| *p != &old_peer_id).cloned().collect();
+
+            let _ = tx.send(ServerMessage::Reconnected {
+                peer_id: old_peer_id.clone(),
+                room: session.room.clone(),
+                peers: other_peers.clone(),
+            });
+
+            // Replay history
+            let history = self.room_manager.room_history(&session.room).await;
+            if !history.is_empty() {
+                let _ = tx.send(ServerMessage::History { messages: history });
+            }
+
+            // Notify others
+            for other in &other_peers {
+                if let Some(handle) = self.peers.read().await.get(other) {
+                    let _ = handle.tx.send(ServerMessage::PeerReconnected {
+                        peer_id: old_peer_id.clone(),
+                    });
+                }
+            }
+        } else {
+            let _ = tx.send(ServerMessage::Error {
+                message: "session not found or expired".to_string(),
+            });
+        }
+    }
+
+    async fn maybe_publish_to_cluster(&self, room: &RoomId, msg: &ServerMessage) {
+        let guard = self.cluster_publisher.read().await;
+        if let Some(ref publisher) = *guard {
+            publisher.publish(room, msg).await;
+        }
+    }
+
+    #[tracing::instrument(skip(self, msg), fields(%peer_id, %target))]
     async fn store_and_forward(&self, peer_id: &PeerId, target: PeerId, msg: ServerMessage) -> Result<()> {
         let room = {
             let peers = self.peers.read().await;
@@ -261,11 +600,13 @@ impl SignalingServer {
         if let Some(room_id) = room {
             let json = serde_json::to_string(&msg).unwrap_or_default();
             self.room_manager.store_message(&room_id, json).await;
+            self.maybe_publish_to_cluster(&room_id, &msg).await;
         }
 
         self.forward_to_peer(target, msg).await
     }
 
+    #[tracing::instrument(skip(self, msg), fields(%target))]
     async fn forward_to_peer(&self, target: PeerId, msg: ServerMessage) -> Result<()> {
         let peers = self.peers.read().await;
         let handle = peers
@@ -278,16 +619,106 @@ impl SignalingServer {
         Ok(())
     }
 
-    async fn cleanup_peer(&self, peer_id: &PeerId) {
-        let mut peers = self.peers.write().await;
-        let room = self.room_manager.remove_peer(peer_id).await;
-        peers.remove(peer_id);
-        drop(peers);
+    pub async fn all_rooms(&self) -> Vec<(RoomId, Vec<PeerId>)> {
+        self.room_manager.all_rooms().await
+    }
 
+    pub async fn room_peers(&self, room: &RoomId) -> Vec<PeerId> {
+        self.room_manager.peers_in_room(room).await
+    }
+
+    pub async fn send_to_peer(&self, peer_id: &PeerId, msg: ServerMessage) {
+        if let Some(handle) = self.peers.read().await.get(peer_id) {
+            let _ = handle.tx.send(msg);
+        }
+    }
+
+    pub async fn kick_peer(&self, peer_id: &PeerId) {
+        if let Some(handle) = self.peers.read().await.get(peer_id) {
+            let _ = handle.tx.send(ServerMessage::Kick {
+                reason: "kicked by admin".to_string(),
+            });
+        }
+    }
+
+    async fn delayed_cleanup_peer(&self, peer_id: &PeerId, grace_secs: usize) {
+        let room = {
+            let peers = self.peers.read().await;
+            if let Some(handle) = peers.get(peer_id) {
+                handle.room.clone()
+            } else {
+                None
+            }
+        };
+
+        if let Some(room_id) = room {
+            let token = {
+                let peers = self.peers.read().await;
+                if let Some(handle) = peers.get(peer_id) {
+                    handle.session_token.clone()
+                } else {
+                    String::new()
+                }
+            };
+
+            {
+                let mut sessions = self.disconnected_sessions.write().await;
+                sessions.insert(
+                    peer_id.clone(),
+                    DisconnectedSession {
+                        room: room_id.clone(),
+                        session_token: token,
+                    },
+                );
+            }
+
+            // Remove the peer handle but keep them in the room manager
+            {
+                let mut peers = self.peers.write().await;
+                peers.remove(peer_id);
+            }
+
+            let peer_id = peer_id.clone();
+            let server = self.clone();
+            let room_id_for_task = room_id.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(tokio::time::Duration::from_secs(grace_secs as u64)).await;
+                server.finalize_cleanup(&peer_id, &room_id_for_task).await;
+            });
+        } else {
+            // Not in a room; immediate cleanup
+            let mut peers = self.peers.write().await;
+            peers.remove(peer_id);
+        }
+    }
+
+    async fn finalize_cleanup(&self, peer_id: &PeerId, room: &RoomId) {
+        // Check if reconnect happened (session removed means reconnect succeeded)
+        {
+            let sessions = self.disconnected_sessions.read().await;
+            if !sessions.contains_key(peer_id) {
+                return;
+            }
+        }
+
+        {
+            let mut sessions = self.disconnected_sessions.write().await;
+            sessions.remove(peer_id);
+        }
+
+        let room = self.room_manager.leave(peer_id).await;
         if let Some(room) = room {
             let room_peers = self.room_manager.peers_in_room(&room).await;
-            if room_peers.is_empty() {
+            let is_empty = room_peers.is_empty();
+            if is_empty {
                 self.metrics.room_destroyed();
+            }
+            let guard = self.webhook.read().await;
+            if let Some(ref wh) = *guard {
+                wh.peer_left(&room, peer_id).await;
+                if is_empty {
+                    wh.room_destroyed(&room).await;
+                }
             }
             let peers = self.peers.read().await;
             for other in room_peers {
@@ -299,6 +730,56 @@ impl SignalingServer {
                         });
                 }
             }
+        }
+    }
+
+    async fn cleanup_peer(&self, peer_id: &PeerId) {
+        let mut peers = self.peers.write().await;
+        let room = self.room_manager.remove_peer(peer_id).await;
+        peers.remove(peer_id);
+        drop(peers);
+
+        if let Some(room) = room {
+            let room_peers = self.room_manager.peers_in_room(&room).await;
+            let is_empty = room_peers.is_empty();
+            if is_empty {
+                self.metrics.room_destroyed();
+            }
+            let guard = self.webhook.read().await;
+            if let Some(ref wh) = *guard {
+                wh.peer_left(&room, peer_id).await;
+                if is_empty {
+                    wh.room_destroyed(&room).await;
+                }
+            }
+            let peers = self.peers.read().await;
+            for other in room_peers {
+                if let Some(handle) = peers.get(&other) {
+                    let _ = handle
+                        .tx
+                        .send(ServerMessage::PeerLeft {
+                            peer_id: peer_id.clone(),
+                        });
+                }
+            }
+        }
+    }
+}
+
+impl Clone for SignalingServer {
+    fn clone(&self) -> Self {
+        Self {
+            room_manager: self.room_manager.clone(),
+            peers: self.peers.clone(),
+            metrics: self.metrics.clone(),
+            rate_limiter: self.rate_limiter.clone(),
+            auth: self.auth.clone(),
+            max_room_size: std::sync::atomic::AtomicUsize::new(self.max_room_size.load(std::sync::atomic::Ordering::Relaxed)),
+            ping_interval_secs: std::sync::atomic::AtomicUsize::new(self.ping_interval_secs.load(std::sync::atomic::Ordering::Relaxed)),
+            session_grace_period_secs: std::sync::atomic::AtomicUsize::new(self.session_grace_period_secs.load(std::sync::atomic::Ordering::Relaxed)),
+            disconnected_sessions: self.disconnected_sessions.clone(),
+            cluster_publisher: tokio::sync::RwLock::new(None),
+            webhook: tokio::sync::RwLock::new(None),
         }
     }
 }

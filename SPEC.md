@@ -11,36 +11,90 @@ The signaling server enables WebRTC peer connections by relaying session descrip
 
 ### Client → Server
 
-| Type    | Fields                              | Description                    |
-|---------|-------------------------------------|--------------------------------|
-| `join`  | `room: string`                      | Join or create a room          |
-| `offer` | `sdp: string`, `target: string`     | Send an SDP offer to a peer    |
-| `answer`| `sdp: string`, `target: string`     | Send an SDP answer to a peer   |
-| `ice`   | `candidate: string`, `target: string` | Forward an ICE candidate   |
-| `leave` | —                                   | Leave the current room         |
+All client messages may include an optional `version` field (default: `1`).
+
+| Type    | Fields                                             | Description                    |
+|---------|----------------------------------------------------|--------------------------------|
+| `join`  | `room: string`, `password: string?`, `token: string?`, `version?: number` | Join or create a room |
+| `offer` | `sdp: string`, `target: string`                    | Send an SDP offer to a peer    |
+| `answer`| `sdp: string`, `target: string`                    | Send an SDP answer to a peer   |
+| `ice`   | `candidate: string`, `target: string`             | Forward an ICE candidate       |
+| `broadcast` | `message: string`                              | Broadcast to all room peers    |
+| `data-channel` | `target: string`, `data: string`            | Forward data to a peer         |
+| `reconnect` | `peer_id: string`, `session_token: string` | Restore a disconnected session |
+| `breakout` | `name: string`                                    | Create/join a breakout sub-room |
+| `return` | —                                                  | Return from breakout to parent room |
+| `leave` | —                                                  | Leave the current room         |
 
 ### Server → Client
 
+All server messages include a `version: number` field (current: `1`).
+
 | Type      | Fields                              | Description                    |
 |-----------|-------------------------------------|--------------------------------|
+| `welcome` | `peer_id: string`, `session_token: string` | Connection welcome (when reconnection is enabled) |
+| `joined`  | `peer_id: string`, `room: string`, `peers: [string]` | Room join confirmation |
+| `history` | `messages: [string]`                | Replay of recent room messages |
 | `peer-joined` | `peer_id: string`               | Another peer joined the room   |
 | `peer-left`   | `peer_id: string`               | Another peer left the room     |
+| `peer-reconnected` | `peer_id: string`          | A peer reconnected after a brief disconnect |
+| `reconnected` | `peer_id: string`, `room: string`, `peers: [string]` | Session restore confirmation |
 | `offer`   | `sdp: string`, `peer_id: string`  | Incoming offer from a peer     |
 | `answer`  | `sdp: string`, `peer_id: string`  | Incoming answer from a peer    |
 | `ice`     | `candidate: string`, `peer_id: string` | Incoming ICE candidate    |
+| `broadcast` | `peer_id: string`, `message: string` | Incoming broadcast       |
+| `data-channel` | `peer_id: string`, `data: string` | Incoming data message   |
 | `error`   | `message: string`                 | Server-side error              |
-| `joined`  | `peer_id: string`, `room: string`, `peers: [string]` | Room join confirmation |
 
 ## Room Semantics
 - Rooms are created on first `join` and destroyed when empty
 - A peer can only be in one room at a time
 - Messages with `target` are forwarded only to that peer
 - `peer-joined` / `peer-left` are broadcast to all other peers in the room
+- The first peer to join a room may optionally set a `password`; subsequent joins must provide the same password
+- When `--jwt-secret` is set, `join` requires a valid `token` signed with HS256 and containing the matching `room` claim
+- Recent messages (offers, answers, ICE, broadcast, data-channel) are buffered per room (up to 64) and replayed as `history` to late joiners
+- A configurable `max-room-size` can reject joins when the room is full
+- When `--session-grace-period` is set, a disconnected peer's session is kept alive for the configured duration. If the peer reconnects with the same `peer_id` and `session_token` within that window, their session is restored seamlessly without broadcasting `peer-left` / `peer-joined`
+- `breakout { name }` creates a sub-room named `{current_room}#{name}`, records the parent relationship, and moves the peer there. Parent room peers receive `peer-left`; breakout room peers (if any) receive `peer-joined`
+- `return` moves a peer from a breakout room back to its parent room. Breakout peers receive `peer-left`; parent room peers receive `peer-joined`
+- Breakout rooms are destroyed when empty, just like regular rooms
 
 ## Error Handling
 - Malformed JSON or unknown types return an `error` message
 - Missing fields return an `error` message
 - Sending to a nonexistent peer returns an `error` message
+- Joining a password-protected room with an incorrect or missing password returns `unauthorized`
+- Exceeding the per-peer rate limit (100 messages/sec) returns `rate limited`
+- Joining a room that has reached its size limit returns `room full`
+
+## HTTP Endpoints
+
+| Method | Path                     | Response                              | Description                    |
+|--------|--------------------------|---------------------------------------|--------------------------------|
+| `GET`  | `/health`                | `{"status":"ok"}`                    | Health check                   |
+| `GET`  | `/metrics`               | `{"peers_connected":N,...}`          | Runtime counters (JSON)        |
+| `GET`  | `/metrics/prometheus`    | Prometheus text format                | Runtime counters (Prometheus)  |
+| `GET`  | `/config`                | `{"ice_servers":[...]}`              | TURN/STUN server list          |
+| `GET`  | `/admin/rooms`           | `[["room-id",["peer-id",...]],...]` | List all rooms with peers      |
+| `POST` | `/admin/kick/{peer-id}`  | `ok`                                  | Disconnect a peer              |
+
+## API Versioning
+- The current protocol version is `1`
+- Client messages may omit `version`; it defaults to `1`
+- Server messages always include `version: 1`
+- A `version` mismatch returns an `error` message with `protocol version mismatch`
+
+## Clustering
+- Enabled by passing `--redis-url` (e.g., `redis://localhost:6379`)
+- All room messages (offer, answer, ice, broadcast, data-channel) are published to Redis channel `meeting:room:{room_id}`
+- Each instance subscribes to `meeting:room:*` and forwards received messages to local peers
+- Enables horizontal scaling across multiple server instances
+
+## Webhooks
+- Enabled by passing `--webhook-url`
+- Events are sent as HTTP POST with JSON body: `{ "event": "...", "payload": {...} }`
+- Events: `peer_joined`, `peer_left`, `room_created`, `room_destroyed`
 
 ## IDs
 - Peer IDs are UUID v4 strings assigned on connection

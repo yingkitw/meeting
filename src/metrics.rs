@@ -51,6 +51,32 @@ impl Metrics {
             rate_limited: self.rate_limited.load(Ordering::Relaxed),
         }
     }
+
+    pub fn to_prometheus(&self) -> String {
+        let snap = self.snapshot();
+        format!(
+            "# HELP meeting_peers_connected Number of currently connected peers\n\
+             # TYPE meeting_peers_connected gauge\n\
+             meeting_peers_connected {}\n\
+             # HELP meeting_rooms_active Number of active rooms\n\
+             # TYPE meeting_rooms_active gauge\n\
+             meeting_rooms_active {}\n\
+             # HELP meeting_messages_received_total Total messages received\n\
+             # TYPE meeting_messages_received_total counter\n\
+             meeting_messages_received_total {}\n\
+             # HELP meeting_messages_sent_total Total messages sent\n\
+             # TYPE meeting_messages_sent_total counter\n\
+             meeting_messages_sent_total {}\n\
+             # HELP meeting_rate_limited_total Total rate-limited messages\n\
+             # TYPE meeting_rate_limited_total counter\n\
+             meeting_rate_limited_total {}\n",
+            snap.peers_connected,
+            snap.rooms_active,
+            snap.messages_received,
+            snap.messages_sent,
+            snap.rate_limited,
+        )
+    }
 }
 
 #[derive(Debug, serde::Serialize)]

@@ -8,11 +8,17 @@ A lightweight WebRTC signaling server written in Rust. It handles SDP offer/answ
 # Build
 cargo build --release
 
-# Run
-RUST_LOG=info cargo run
+# Run with defaults
+RUST_LOG=info cargo run -- --ws-addr 0.0.0.0:8080 --http-addr 0.0.0.0:8081
+
+# Run with TLS
+RUST_LOG=info cargo run -- --tls-cert cert.pem --tls-key key.pem --wss-addr 0.0.0.0:8443
+
+# See all options
+cargo run -- --help
 ```
 
-The server listens on `ws://0.0.0.0:8080` by default.
+The server listens on `ws://0.0.0.0:8080` and `http://0.0.0.0:8081` by default.
 
 ## Usage
 
@@ -23,40 +29,62 @@ Connect via WebSocket and send JSON messages:
 - **Send an offer**: `{"type":"offer","sdp":"v=0...","target":"peer-id"}`
 - **Send an answer**: `{"type":"answer","sdp":"v=0...","target":"peer-id"}`
 - **Send ICE candidate**: `{"type":"ice","candidate":"candidate:...","target":"peer-id"}`
+- **Broadcast to room**: `{"type":"broadcast","message":"hello"}`
 - **Leave a room**: `{"type":"leave"}`
 
 ## HTTP Endpoints
 
 - `GET /health` - Health check (`{"status":"ok"}`)
-- `GET /metrics` - Runtime metrics (peers, rooms, messages, rate-limited count)
+- `GET /metrics` - Runtime metrics JSON (peers, rooms, messages, rate-limited count)
+- `GET /metrics/prometheus` - Prometheus text format metrics
 - `GET /config` - TURN/STUN server configuration
+- `GET /admin/rooms` - List all rooms with peer counts
+- `POST /admin/kick/{peer-id}` - Disconnect a peer
 
-## Environment Variables
+## CLI Options
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `WS_ADDR` | `0.0.0.0:8080` | WebSocket listener address |
-| `HTTP_ADDR` | `0.0.0.0:8081` | HTTP listener address |
-| `WSS_ADDR` | `0.0.0.0:8443` | WSS listener address (when TLS is configured) |
-| `TLS_CERT` | - | Path to TLS certificate file |
-| `TLS_KEY` | - | Path to TLS private key file |
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--ws-addr` | `0.0.0.0:8080` | WebSocket listener address |
+| `--http-addr` | `0.0.0.0:8081` | HTTP listener address |
+| `--wss-addr` | `0.0.0.0:8443` | WSS listener address |
+| `--tls-cert` | - | Path to TLS certificate file |
+| `--tls-key` | - | Path to TLS private key file |
+| `--state-file` | `room_state.json` | Room password persistence file |
+| `--max-room-size` | `0` | Maximum peers per room (0 = unlimited) |
+| `--ping-interval` | `0` | WebSocket ping interval in seconds (0 = disabled) |
+| `--log-format` | `pretty` | Log format: `pretty` or `json` |
+| `--redis-url` | - | Redis URL for clustering (e.g., `redis://localhost:6379`) |
+| `--jwt-secret` | - | Secret key for JWT token authentication |
+| `--webhook-url` | - | URL to POST webhook events to |
 
 ## Features
 
 - **Room management** - Create and join rooms with optional password protection
+- **Room size limit** - Enforce maximum peers per room via `--max-room-size`
+- **Broadcast** - Send messages to all peers in a room
 - **Rate limiting** - Per-peer message rate limiting (100/sec window)
 - **Message history** - Late joiners receive up to 64 recent messages
-- **Metrics** - Atomic counters exposed via HTTP `/metrics`
+- **Metrics** - Atomic counters exposed via HTTP `/metrics` and `/metrics/prometheus`
+- **Admin dashboard** - HTTP endpoints to list rooms and kick peers
 - **TURN/STUN config** - HTTP endpoint returning ICE server configuration
 - **TLS/WSS** - Optional secure WebSocket listener via rustls
+- **Ping/pong keepalive** - Configurable WebSocket ping interval
+- **Structured logging** - JSON log output via `--log-format json`
+- **OpenTelemetry tracing** - Distributed tracing with `tracing-opentelemetry`
+- **API versioning** - Protocol version checked on every message
+- **Clustering** - Redis pub/sub for multi-instance message relay via `--redis-url`
+- **JWT authentication** - Token-based room access via `--jwt-secret`
+- **Webhook events** - HTTP callbacks for peer_joined, peer_left, room_created, room_destroyed
+- **Data channel relay** - Forward arbitrary data messages between peers
 - **Persistence** - Room passwords saved to `room_state.json` on shutdown and restored on startup
 - **Graceful shutdown** - Ctrl+C triggers clean state persistence
 
 ## Docker
 
 ```bash
-docker build -t webrtc-server .
-docker run -p 8080:8080 -p 8081:8081 webrtc-server
+docker build -t meeting .
+docker run -p 8080:8080 -p 8081:8081 meeting
 ```
 
 ## Architecture

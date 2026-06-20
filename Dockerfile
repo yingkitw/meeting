@@ -7,8 +7,6 @@ RUN cargo build --release
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY --from=builder /app/target/release/webrtc-server /app/webrtc-server
-ENV WS_ADDR=0.0.0.0:8080
-ENV HTTP_ADDR=0.0.0.0:8081
+COPY --from=builder /app/target/release/meeting /app/meeting
 EXPOSE 8080 8081
-CMD ["/app/webrtc-server"]
+CMD ["/app/meeting", "--ws-addr", "0.0.0.0:8080", "--http-addr", "0.0.0.0:8081"]
