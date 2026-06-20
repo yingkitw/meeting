@@ -24,6 +24,14 @@ All client messages may include an optional `version` field (default: `1`).
 | `reconnect` | `peer_id: string`, `session_token: string` | Restore a disconnected session |
 | `breakout` | `name: string`                                    | Create/join a breakout sub-room |
 | `return` | —                                                  | Return from breakout to parent room |
+| `e2ee-key` | `key: string`                                     | Broadcast an E2EE key to room peers |
+| `subscribe` | `peer_id: string`                               | Subscribe to a peer's broadcasts/keys |
+| `unsubscribe` | `peer_id: string`                             | Unsubscribe from a peer's broadcasts/keys |
+| `speaking` | `active: boolean`                                | Report voice activity status to room |
+| `screen-share` | `active: boolean`                            | Report screen sharing start/stop to room |
+| `layers` | `target: string`, `layers: [string]`              | Request simulcast layers from a peer |
+| `bandwidth` | `target: string`, `bitrate: number`            | Report bandwidth / request bitrate from a peer |
+| `presence` | `display_name: string?`, `role: string?`, `avatar: string?` | Update participant metadata in room |
 | `leave` | —                                                  | Leave the current room         |
 
 ### Server → Client
@@ -44,6 +52,12 @@ All server messages include a `version: number` field (current: `1`).
 | `ice`     | `candidate: string`, `peer_id: string` | Incoming ICE candidate    |
 | `broadcast` | `peer_id: string`, `message: string` | Incoming broadcast       |
 | `data-channel` | `peer_id: string`, `data: string` | Incoming data message   |
+| `e2ee-key` | `peer_id: string`, `key: string`  | Incoming E2EE key from a peer  |
+| `speaking` | `peer_id: string`, `active: boolean` | Peer voice activity status    |
+| `screen-share` | `peer_id: string`, `active: boolean` | Peer screen sharing status  |
+| `layers` | `peer_id: string`, `layers: [string]` | Peer simulcast layer request |
+| `bandwidth` | `peer_id: string`, `bitrate: number` | Peer bandwidth report/request |
+| `presence` | `peer_id: string`, `display_name: string?`, `role: string?`, `avatar: string?` | Peer metadata update |
 | `error`   | `message: string`                 | Server-side error              |
 
 ## Room Semantics
@@ -53,12 +67,21 @@ All server messages include a `version: number` field (current: `1`).
 - `peer-joined` / `peer-left` are broadcast to all other peers in the room
 - The first peer to join a room may optionally set a `password`; subsequent joins must provide the same password
 - When `--jwt-secret` is set, `join` requires a valid `token` signed with HS256 and containing the matching `room` claim
-- Recent messages (offers, answers, ICE, broadcast, data-channel) are buffered per room (up to 64) and replayed as `history` to late joiners
+- Recent messages (offers, answers, ICE, broadcast, data-channel, e2ee-key) are buffered per room (up to 64) and replayed as `history` to late joiners
 - A configurable `max-room-size` can reject joins when the room is full
 - When `--session-grace-period` is set, a disconnected peer's session is kept alive for the configured duration. If the peer reconnects with the same `peer_id` and `session_token` within that window, their session is restored seamlessly without broadcasting `peer-left` / `peer-joined`
 - `breakout { name }` creates a sub-room named `{current_room}#{name}`, records the parent relationship, and moves the peer there. Parent room peers receive `peer-left`; breakout room peers (if any) receive `peer-joined`
 - `return` moves a peer from a breakout room back to its parent room. Breakout peers receive `peer-left`; parent room peers receive `peer-joined`
 - Breakout rooms are destroyed when empty, just like regular rooms
+- On `join`, new peers are automatically subscribed to all existing room peers (and vice versa), preserving backward-compatible broadcast behavior
+- `subscribe { peer_id }` / `unsubscribe { peer_id }` allow peers to opt in/out of receiving `broadcast` and `e2ee-key` messages from specific peers
+- Targeted messages (`offer`, `answer`, `ice`, `data-channel`) are always forwarded regardless of subscription state
+- `speaking { active }` reports voice activity status and is broadcast to subscribed room peers (useful for "who's speaking" UI indicators)
+- `screen-share { active }` reports screen sharing start/stop and is broadcast to subscribed room peers (useful for layout changes and UI indicators)
+- `layers { target, layers }` is a targeted message sent by a subscriber to a publisher to request specific simulcast layers (e.g., `["low", "mid", "high"]`), enabling SVC layer negotiation in selective forwarding scenarios
+- `bandwidth { target, bitrate }` is a targeted message for adaptive bitrate signaling. Subscribers report estimated available bandwidth (bps) to publishers, enabling clients to adjust encoding quality without server-side media processing
+- `presence { display_name, role, avatar }` broadcasts participant metadata (display name, role, avatar URL) to subscribed room peers, enabling rich UI without server-side media processing
+- When a peer leaves or disconnects, their subscription entries are cleaned up
 
 ## Error Handling
 - Malformed JSON or unknown types return an `error` message

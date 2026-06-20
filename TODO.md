@@ -32,23 +32,28 @@
 - [x] Data channel relay message type
 - [x] Automatic reconnection / resiliency with session restore
 - [x] Breakout rooms (sub-rooms within a main room)
+- [x] End-to-end encryption (E2EE) key exchange for insertable streams
+- [x] Selective subscriptions / selective forwarding (subscribers pick which peers to receive from)
+- [x] Voice activity detection (VAD) signaling (speaking events)
+- [x] Screen sharing signaling (start/stop events)
+- [x] Simulcast / SVC layer negotiation signaling
+- [x] Adaptive bitrate and bandwidth estimation signaling
+- [x] Participant metadata / presence signaling (display name, role, avatar)
 
 ## In Progress
 
 ## Pending
 
 ## Ideas / Brainstorming
-- [ ] Selective subscriptions / selective forwarding (subscribers pick which tracks to receive)
-- [ ] Simulcast / SVC (Scalable Video Coding) support
-- [ ] Adaptive bitrate and bandwidth estimation
+- [ ] Room lock / unlock signaling (prevent new joins mid-session)
+- [ ] Moderator kick via WebSocket message (room-level, not just admin HTTP)
+- [ ] Waiting room / lobby with admit/deny flow
+- [ ] Raised hand / reaction signaling (emoji reactions, hand raised)
 - [ ] Media recording / egress (save WebRTC streams to file)
 - [ ] SIP gateway integration for PSTN / phone calls
 - [ ] RTSP / RTP ingest for camera streaming
 - [ ] WHIP / WHEP support (HTTP-based WebRTC ingestion)
 - [ ] End-to-end encryption (E2EE) with DTLS-SRTP key management
-- [ ] Breakout rooms (sub-rooms within a main room)
-- [ ] Screen sharing with codec optimization
-- [ ] Noise suppression / voice activity detection (VAD)
 - [ ] Load balancing and region-based cascading
 - [ ] Plugin / middleware architecture for extensibility
 - [ ] SDKs for Web, iOS, Android, React Native, Unity, Flutter

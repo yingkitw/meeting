@@ -24,12 +24,12 @@ impl RoomManager {
         let mut peer_rooms = self.peer_rooms.write().await;
 
         // Remove from previous room if any
-        if let Some(prev) = peer_rooms.remove(&peer) {
-            if let Some(peers) = rooms.get_mut(&prev) {
-                peers.remove(&peer);
-                if peers.is_empty() {
-                    rooms.remove(&prev);
-                }
+        if let Some(prev) = peer_rooms.remove(&peer)
+            && let Some(peers) = rooms.get_mut(&prev)
+        {
+            peers.remove(&peer);
+            if peers.is_empty() {
+                rooms.remove(&prev);
             }
         }
 

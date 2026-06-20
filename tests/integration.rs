@@ -1071,3 +1071,382 @@ async fn test_return_without_breakout_returns_error() {
     assert_eq!(err["type"], "error");
     assert!(err["message"].as_str().unwrap().contains("not in a breakout room"));
 }
+
+// ============================================================================
+// E2EE Key Exchange Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_e2ee_key_broadcast_to_room_peers() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"e2ee-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"e2ee-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_b).await;
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    peer_a.send(Message::Text(r#"{"type":"e2ee-key","key":"public-key-123"}"#.into())).await.unwrap();
+
+    let key_msg = recv_msg(&mut peer_b).await;
+    assert_eq!(key_msg["type"], "e2ee-key");
+    assert_eq!(key_msg["key"], "public-key-123");
+    assert_eq!(key_msg["peer_id"], peer_a_id);
+}
+
+#[tokio::test]
+async fn test_e2ee_key_stored_in_history_for_late_joiner() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"e2ee-hist-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_a).await;
+
+    peer_a.send(Message::Text(r#"{"type":"e2ee-key","key":"hist-key"}"#.into())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut peer_b = ws_connect(ws_port).await;
+    peer_b.send(Message::Text(r#"{"type":"join","room":"e2ee-hist-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_b).await; // joined
+
+    let history = recv_msg(&mut peer_b).await;
+    assert_eq!(history["type"], "history");
+    let messages = history["messages"].as_array().unwrap();
+    assert!(!messages.is_empty());
+    let first = parse_json(messages[0].as_str().unwrap());
+    assert_eq!(first["type"], "e2ee-key");
+    assert_eq!(first["key"], "hist-key");
+}
+
+// ============================================================================
+// Selective Subscription Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_unsubscribe_blocks_broadcast_from_sender() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"sub-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"sub-room"}"#.into())).await.unwrap();
+    let b_joined = recv_msg(&mut peer_b).await;
+    let peer_b_id = b_joined["peer_id"].as_str().unwrap().to_string();
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    // B unsubscribes from A
+    peer_b.send(Message::Text(
+        format!(r#"{{"type":"unsubscribe","peer_id":"{}"}}"#, peer_a_id).into()
+    )).await.unwrap();
+
+    // A broadcasts — B should NOT receive it
+    peer_a.send(Message::Text(r#"{"type":"broadcast","message":"hello"}"#.into())).await.unwrap();
+    let result = timeout(Duration::from_millis(300), peer_b.next()).await;
+    assert!(result.is_err(), "peer_b should not receive broadcast after unsubscribing");
+
+    // B re-subscribes to A
+    peer_b.send(Message::Text(
+        format!(r#"{{"type":"subscribe","peer_id":"{}"}}"#, peer_a_id).into()
+    )).await.unwrap();
+
+    // A broadcasts again — B SHOULD receive it
+    peer_a.send(Message::Text(r#"{"type":"broadcast","message":"hello again"}"#.into())).await.unwrap();
+    let bc = recv_msg(&mut peer_b).await;
+    assert_eq!(bc["type"], "broadcast");
+    assert_eq!(bc["message"], "hello again");
+}
+
+#[tokio::test]
+async fn test_targeted_messages_ignore_subscriptions() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"target-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"target-room"}"#.into())).await.unwrap();
+    let b_joined = recv_msg(&mut peer_b).await;
+    let peer_b_id = b_joined["peer_id"].as_str().unwrap().to_string();
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    // B unsubscribes from A
+    peer_b.send(Message::Text(
+        format!(r#"{{"type":"unsubscribe","peer_id":"{}"}}"#, peer_a_id).into()
+    )).await.unwrap();
+
+    // A sends a targeted offer to B — should still arrive regardless of subscription
+    peer_a.send(Message::Text(
+        format!(r#"{{"type":"offer","sdp":"v=0","target":"{}"}}"#, peer_b_id).into()
+    )).await.unwrap();
+
+    let offer = recv_msg(&mut peer_b).await;
+    assert_eq!(offer["type"], "offer");
+    assert_eq!(offer["sdp"], "v=0");
+}
+
+// ============================================================================
+// VAD (Voice Activity Detection) Signaling Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_speaking_event_broadcast_to_room_peers() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"vad-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"vad-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_b).await;
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    peer_a.send(Message::Text(r#"{"type":"speaking","active":true}"#.into())).await.unwrap();
+
+    let speaking = recv_msg(&mut peer_b).await;
+    assert_eq!(speaking["type"], "speaking");
+    assert_eq!(speaking["active"], true);
+    assert_eq!(speaking["peer_id"], peer_a_id);
+}
+
+#[tokio::test]
+async fn test_speaking_event_respects_subscriptions() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"vad-sub-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"vad-sub-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_b).await;
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    // B unsubscribes from A
+    peer_b.send(Message::Text(
+        format!(r#"{{"type":"unsubscribe","peer_id":"{}"}}"#, peer_a_id).into()
+    )).await.unwrap();
+
+    // A reports speaking — B should NOT receive it
+    peer_a.send(Message::Text(r#"{"type":"speaking","active":true}"#.into())).await.unwrap();
+    let result = timeout(Duration::from_millis(300), peer_b.next()).await;
+    assert!(result.is_err(), "peer_b should not receive speaking event after unsubscribing");
+}
+
+// ============================================================================
+// Screen Share Signaling Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_screen_share_event_broadcast_to_room_peers() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"ss-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"ss-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_b).await;
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    peer_a.send(Message::Text(r#"{"type":"screen-share","active":true}"#.into())).await.unwrap();
+
+    let ss = recv_msg(&mut peer_b).await;
+    assert_eq!(ss["type"], "screen-share");
+    assert_eq!(ss["active"], true);
+    assert_eq!(ss["peer_id"], peer_a_id);
+}
+
+#[tokio::test]
+async fn test_screen_share_stop_event_broadcast() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"ss-stop-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"ss-stop-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_b).await;
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    peer_a.send(Message::Text(r#"{"type":"screen-share","active":true}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_b).await; // active:true
+
+    peer_a.send(Message::Text(r#"{"type":"screen-share","active":false}"#.into())).await.unwrap();
+
+    let ss = recv_msg(&mut peer_b).await;
+    assert_eq!(ss["type"], "screen-share");
+    assert_eq!(ss["active"], false);
+    assert_eq!(ss["peer_id"], peer_a_id);
+}
+
+// ============================================================================
+// Simulcast / Layer Negotiation Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_layers_forwarded_to_target_peer() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"simulcast-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"simulcast-room"}"#.into())).await.unwrap();
+    let b_joined = recv_msg(&mut peer_b).await;
+    let peer_b_id = b_joined["peer_id"].as_str().unwrap().to_string();
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    // B tells A which simulcast layers to send
+    peer_b.send(Message::Text(
+        format!(r#"{{"type":"layers","target":"{}","layers":["low","mid"]}}"#, peer_a_id).into()
+    )).await.unwrap();
+
+    let layers = recv_msg(&mut peer_a).await;
+    assert_eq!(layers["type"], "layers");
+    assert_eq!(layers["peer_id"], peer_b_id);
+    let received_layers = layers["layers"].as_array().unwrap();
+    assert_eq!(received_layers.len(), 2);
+    assert_eq!(received_layers[0], "low");
+    assert_eq!(received_layers[1], "mid");
+}
+
+#[tokio::test]
+async fn test_layers_to_unknown_peer_returns_error() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"layers-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_a).await; // joined
+
+    peer_a.send(Message::Text(
+        r#"{"type":"layers","target":"nonexistent-peer","layers":["low"]}"#.into()
+    )).await.unwrap();
+
+    let err = recv_msg(&mut peer_a).await;
+    assert_eq!(err["type"], "error");
+}
+
+// ============================================================================
+// Bandwidth Signaling Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_bandwidth_forwarded_to_target_peer() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"bw-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"bw-room"}"#.into())).await.unwrap();
+    let b_joined = recv_msg(&mut peer_b).await;
+    let peer_b_id = b_joined["peer_id"].as_str().unwrap().to_string();
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    // B reports available bandwidth to A
+    peer_b.send(Message::Text(
+        format!(r#"{{"type":"bandwidth","target":"{}","bitrate":1500000}}"#, peer_a_id).into()
+    )).await.unwrap();
+
+    let bw = recv_msg(&mut peer_a).await;
+    assert_eq!(bw["type"], "bandwidth");
+    assert_eq!(bw["peer_id"], peer_b_id);
+    assert_eq!(bw["bitrate"], 1500000);
+}
+
+#[tokio::test]
+async fn test_bandwidth_to_unknown_peer_returns_error() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"bw-err-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_a).await; // joined
+
+    peer_a.send(Message::Text(
+        r#"{"type":"bandwidth","target":"ghost-peer","bitrate":500000}"#.into()
+    )).await.unwrap();
+
+    let err = recv_msg(&mut peer_a).await;
+    assert_eq!(err["type"], "error");
+}
+
+// ============================================================================
+// Presence Signaling Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_presence_broadcast_to_room_peers() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"presence-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"presence-room"}"#.into())).await.unwrap();
+    let b_joined = recv_msg(&mut peer_b).await;
+    let peer_b_id = b_joined["peer_id"].as_str().unwrap().to_string();
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    // A sends presence update
+    peer_a.send(Message::Text(
+        r#"{"type":"presence","display_name":"Alice","role":"moderator"}"#.into()
+    )).await.unwrap();
+
+    let presence = recv_msg(&mut peer_b).await;
+    assert_eq!(presence["type"], "presence");
+    assert_eq!(presence["peer_id"], peer_a_id);
+    assert_eq!(presence["display_name"], "Alice");
+    assert_eq!(presence["role"], "moderator");
+}
+
+#[tokio::test]
+async fn test_presence_respects_subscriptions() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"presence-sub-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"presence-sub-room"}"#.into())).await.unwrap();
+    let b_joined = recv_msg(&mut peer_b).await;
+    let peer_b_id = b_joined["peer_id"].as_str().unwrap().to_string();
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    // B unsubscribes from A
+    peer_b.send(Message::Text(
+        format!(r#"{{"type":"unsubscribe","peer_id":"{}"}}"#, peer_a_id).into()
+    )).await.unwrap();
+
+    // A sends presence update
+    peer_a.send(Message::Text(
+        r#"{"type":"presence","display_name":"Alice"}"#.into()
+    )).await.unwrap();
+
+    // B should not receive it because unsubscribed
+    let result = tokio::time::timeout(tokio::time::Duration::from_secs(1), recv_msg(&mut peer_b)).await;
+    assert!(result.is_err());
+}

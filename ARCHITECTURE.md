@@ -28,6 +28,13 @@
 - `webhook` — HTTP client for sending peer/room lifecycle events.
 - `session restore` — Delayed peer cleanup with grace-period reconnection. When `--session-grace-period` is enabled, disconnected peers are kept in their room for a configurable duration. Reconnecting with a valid `session_token` swaps the WebSocket handle seamlessly.
 - `breakout rooms` — Sub-rooms within a main room. `RoomManager` tracks parent relationships so peers can move into breakout rooms (`breakout {name}`) and return to the parent (`return`).
+- `e2ee key exchange` — Peers can broadcast encryption keys (`e2ee-key {key}`) to all room participants. Keys are buffered in room history so late joiners receive them, and published to the cluster if configured.
+- `selective subscriptions` — Per-peer subscription sets control which senders' `broadcast` and `e2ee-key` messages are forwarded. Auto-subscribed on `join` for backward compatibility; peers can `subscribe`/`unsubscribe` to opt in/out. Targeted messages (offer/answer/ice/data-channel) are unaffected.
+- `VAD signaling` — Peers report voice activity via `speaking {active}`. The server relays these events to subscribed room peers, enabling client-side "who's speaking" indicators without media processing on the server.
+- `screen share signaling` — Peers report screen sharing state via `screen-share {active}`. The server relays these events to subscribed room peers, enabling layout changes and UI indicators without media processing on the server.
+- `simulcast layer negotiation` — Peers send targeted `layers {target, layers}` messages to request specific simulcast layers from a publisher (e.g., `["low", "mid", "high"]`). The server forwards these like offer/answer, enabling SVC layer negotiation in selective forwarding scenarios without media processing on the server.
+- `bandwidth signaling` — Peers send targeted `bandwidth {target, bitrate}` messages to report estimated available bandwidth (bps) to publishers. The server forwards these like offer/answer, enabling client-side adaptive bitrate without server-side media processing.
+- `presence signaling` — Peers broadcast `presence {display_name, role, avatar}` to share participant metadata with subscribed room peers, enabling rich UI (display names, moderator badges, avatars) without server-side media processing.
 
 ## Concurrency Model
 - One `tokio::task` per WebSocket connection.
@@ -40,13 +47,19 @@
 3. Client sends `join` (optionally with `password` or `token`).
 4. `Auth` validates credentials. `RoomManager` adds the peer to the room and broadcasts `peer-joined`.
 5. Webhook fires `room_created` (if new) and `peer_joined`.
-6. Client sends `offer`/`answer`/`ice`/`data-channel`.
-7. Server resolves the target peer from `RoomManager`, forwards via the stored channel, and publishes to Redis cluster if configured.
-8. Client sends `breakout {name}` to create a sub-room; `RoomManager` records the parent relationship and moves the peer.
-9. Client sends `return` to move back to the parent room.
-10. Client disconnects or sends `leave`.
-11. If `--session-grace-period` is enabled and the peer was in a room, a delayed cleanup task is spawned. If the peer reconnects with a valid token within the grace period, the new WebSocket handle replaces the old one and `peer-reconnected` is broadcast instead of `peer-left`.
-12. Otherwise, server removes the peer from the room, broadcasts `peer-left`, and fires webhook `peer_left` / `room_destroyed`.
+6. Client sends `offer`/`answer`/`ice`/`data-channel`/`e2ee-key`.
+7. Server resolves the target peer from `RoomManager`, forwards via the stored channel, and publishes to Redis cluster if configured. `e2ee-key` is broadcast to subscribed room peers and buffered in history.
+8. Client sends `speaking {active}` to report voice activity; the server relays it to subscribed room peers for UI indicators.
+9. Client sends `screen-share {active}` to report screen sharing state; the server relays it to subscribed room peers for layout changes.
+10. Client sends `layers {target, layers}` to request specific simulcast layers from a publisher; the server forwards it to the target peer.
+11. Client sends `bandwidth {target, bitrate}` to report bandwidth constraints; the server forwards it to the target peer for adaptive bitrate decisions.
+12. Client sends `presence {display_name, role, avatar}` to broadcast participant metadata; the server relays it to subscribed room peers.
+13. Client sends `subscribe`/`unsubscribe` to control which peers' broadcast, e2ee-key, speaking, screen-share, and presence messages they receive.
+14. Client sends `breakout {name}` to create a sub-room; `RoomManager` records the parent relationship and moves the peer.
+15. Client sends `return` to move back to the parent room.
+16. Client disconnects or sends `leave`.
+17. If `--session-grace-period` is enabled and the peer was in a room, a delayed cleanup task is spawned. If the peer reconnects with a valid token within the grace period, the new WebSocket handle replaces the old one and `peer-reconnected` is broadcast instead of `peer-left`.
+18. Otherwise, server removes the peer from the room, broadcasts `peer-left`, and fires webhook `peer_left` / `room_destroyed`.
 
 ## Key Design Decisions
 - **No media processing**: This is a pure signaling server. Media never touches the server.

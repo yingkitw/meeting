@@ -39,8 +39,15 @@ pub struct SignalingServer {
     ping_interval_secs: std::sync::atomic::AtomicUsize,
     session_grace_period_secs: std::sync::atomic::AtomicUsize,
     disconnected_sessions: Arc<tokio::sync::RwLock<std::collections::HashMap<PeerId, DisconnectedSession>>>,
+    subscriptions: Arc<tokio::sync::RwLock<std::collections::HashMap<PeerId, std::collections::HashSet<PeerId>>>>,
     cluster_publisher: tokio::sync::RwLock<Option<ClusterPublisher>>,
     webhook: tokio::sync::RwLock<Option<WebhookClient>>,
+}
+
+impl Default for SignalingServer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SignalingServer {
@@ -55,6 +62,7 @@ impl SignalingServer {
             ping_interval_secs: std::sync::atomic::AtomicUsize::new(0),
             session_grace_period_secs: std::sync::atomic::AtomicUsize::new(0),
             disconnected_sessions: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            subscriptions: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             cluster_publisher: tokio::sync::RwLock::new(None),
             webhook: tokio::sync::RwLock::new(None),
         }
@@ -192,7 +200,7 @@ impl SignalingServer {
                         Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
                         Some(Ok(Message::Frame(_))) => {}
                         Some(Err(e)) => {
-                            return Err(SignalingError::WebSocket(e));
+                            return Err(SignalingError::WebSocket(Box::new(e)));
                         }
                         None => break,
                     }
@@ -204,7 +212,7 @@ impl SignalingServer {
                             let json = Self::serialize_message(&server_msg)?;
                             self.metrics.message_sent();
                             if let Err(e) = write.send(Message::Text(json.into())).await {
-                                return Err(SignalingError::WebSocket(e));
+                                return Err(SignalingError::WebSocket(Box::new(e)));
                             }
                         }
                         None => break,
@@ -218,7 +226,7 @@ impl SignalingServer {
                     }
                 } => {
                     if let Err(e) = write.send(Message::Ping(vec![].into())).await {
-                        return Err(SignalingError::WebSocket(e));
+                        return Err(SignalingError::WebSocket(Box::new(e)));
                     }
                 }
             }
@@ -288,6 +296,17 @@ impl SignalingServer {
                     if let Some(ref wh) = *guard {
                         wh.room_created(&room).await;
                     }
+                }
+
+                // Auto-subscribe: new peer subscribes to all existing, and all existing subscribe to new peer
+                {
+                    let mut subs = self.subscriptions.write().await;
+                    let mut new_peer_subs = std::collections::HashSet::new();
+                    for other in &existing {
+                        new_peer_subs.insert(other.clone());
+                        subs.entry(other.clone()).or_default().insert(peer_id.clone());
+                    }
+                    subs.insert(peer_id.clone(), new_peer_subs);
                 }
                 let guard = self.webhook.read().await;
                 if let Some(ref wh) = *guard {
@@ -377,10 +396,11 @@ impl SignalingServer {
                     self.room_manager.store_message(&room_id, json).await;
                     self.maybe_publish_to_cluster(&room_id, &msg).await;
                     for other in room_peers {
-                        if other != *peer_id {
-                            if let Some(handle) = self.peers.read().await.get(&other) {
-                                let _ = handle.tx.send(msg.clone());
-                            }
+                        if other != *peer_id
+                            && self.is_subscribed(&other, peer_id).await
+                            && let Some(handle) = self.peers.read().await.get(&other)
+                        {
+                            let _ = handle.tx.send(msg.clone());
                         }
                     }
                 }
@@ -391,8 +411,20 @@ impl SignalingServer {
                     peer_id: peer_id.clone(),
                 }).await?;
             }
+            ClientMessage::Layers { target, layers } => {
+                self.store_and_forward(peer_id, target, ServerMessage::Layers {
+                    layers,
+                    peer_id: peer_id.clone(),
+                }).await?;
+            }
+            ClientMessage::Bandwidth { target, bitrate } => {
+                self.store_and_forward(peer_id, target, ServerMessage::Bandwidth {
+                    bitrate,
+                    peer_id: peer_id.clone(),
+                }).await?;
+            }
             ClientMessage::Reconnect { peer_id: reconnect_peer_id, session_token } => {
-                self.handle_reconnect(&peer_id, &tx, reconnect_peer_id, session_token).await;
+                self.handle_reconnect(peer_id, tx, reconnect_peer_id, session_token).await;
             }
             ClientMessage::Breakout { name } => {
                 let current_room = {
@@ -493,6 +525,100 @@ impl SignalingServer {
                         let _ = tx.send(ServerMessage::Error {
                             message: "not in a breakout room".to_string(),
                         });
+                    }
+                }
+            }
+            ClientMessage::E2EEKey { key } => {
+                let room = {
+                    let peers = self.peers.read().await;
+                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
+                    handle.room.clone()
+                };
+                if let Some(room_id) = room {
+                    let room_peers = self.room_manager.peers_in_room(&room_id).await;
+                    let msg = ServerMessage::E2EEKey { peer_id: peer_id.clone(), key };
+                    let json = serde_json::to_string(&msg).unwrap_or_default();
+                    self.room_manager.store_message(&room_id, json).await;
+                    self.maybe_publish_to_cluster(&room_id, &msg).await;
+                    for other in room_peers {
+                        if other != *peer_id
+                            && self.is_subscribed(&other, peer_id).await
+                            && let Some(handle) = self.peers.read().await.get(&other)
+                        {
+                            let _ = handle.tx.send(msg.clone());
+                        }
+                    }
+                }
+            }
+            ClientMessage::Subscribe { peer_id: target } => {
+                let mut subs = self.subscriptions.write().await;
+                subs.entry(peer_id.clone()).or_default().insert(target.clone());
+            }
+            ClientMessage::Unsubscribe { peer_id: target } => {
+                let mut subs = self.subscriptions.write().await;
+                if let Some(set) = subs.get_mut(peer_id) {
+                    set.remove(&target);
+                }
+            }
+            ClientMessage::Speaking { active } => {
+                let room = {
+                    let peers = self.peers.read().await;
+                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
+                    handle.room.clone()
+                };
+                if let Some(room_id) = room {
+                    let room_peers = self.room_manager.peers_in_room(&room_id).await;
+                    let msg = ServerMessage::Speaking { peer_id: peer_id.clone(), active };
+                    for other in room_peers {
+                        if other != *peer_id
+                            && self.is_subscribed(&other, peer_id).await
+                            && let Some(handle) = self.peers.read().await.get(&other)
+                        {
+                            let _ = handle.tx.send(msg.clone());
+                        }
+                    }
+                }
+            }
+            ClientMessage::ScreenShare { active } => {
+                let room = {
+                    let peers = self.peers.read().await;
+                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
+                    handle.room.clone()
+                };
+                if let Some(room_id) = room {
+                    let room_peers = self.room_manager.peers_in_room(&room_id).await;
+                    let msg = ServerMessage::ScreenShare { peer_id: peer_id.clone(), active };
+                    for other in room_peers {
+                        if other != *peer_id
+                            && self.is_subscribed(&other, peer_id).await
+                            && let Some(handle) = self.peers.read().await.get(&other)
+                        {
+                            let _ = handle.tx.send(msg.clone());
+                        }
+                    }
+                }
+            }
+            ClientMessage::Presence { display_name, role, avatar } => {
+                let room = {
+                    let peers = self.peers.read().await;
+                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
+                    handle.room.clone()
+                };
+                if let Some(room_id) = room {
+                    let room_peers = self.room_manager.peers_in_room(&room_id).await;
+                    let msg = ServerMessage::Presence {
+                        peer_id: peer_id.clone(),
+                        display_name,
+                        role,
+                        avatar,
+                    };
+                    for other in room_peers {
+                        if other != *peer_id
+                            && self.is_subscribed(&other, peer_id).await
+                            && let Some(handle) = self.peers.read().await.get(&other)
+                        {
+                            let _ = handle.tx.send(msg.clone());
+                        }
                     }
                 }
             }
@@ -619,6 +745,11 @@ impl SignalingServer {
         Ok(())
     }
 
+    async fn is_subscribed(&self, recipient: &PeerId, sender: &PeerId) -> bool {
+        let subs = self.subscriptions.read().await;
+        subs.get(recipient).map(|s| s.contains(sender)).unwrap_or(true)
+    }
+
     pub async fn all_rooms(&self) -> Vec<(RoomId, Vec<PeerId>)> {
         self.room_manager.all_rooms().await
     }
@@ -692,7 +823,7 @@ impl SignalingServer {
         }
     }
 
-    async fn finalize_cleanup(&self, peer_id: &PeerId, room: &RoomId) {
+    async fn finalize_cleanup(&self, peer_id: &PeerId, _room: &RoomId) {
         // Check if reconnect happened (session removed means reconnect succeeded)
         {
             let sessions = self.disconnected_sessions.read().await;
@@ -731,6 +862,13 @@ impl SignalingServer {
                 }
             }
         }
+        {
+            let mut subs = self.subscriptions.write().await;
+            subs.remove(peer_id);
+            for (_, set) in subs.iter_mut() {
+                set.remove(peer_id);
+            }
+        }
     }
 
     async fn cleanup_peer(&self, peer_id: &PeerId) {
@@ -763,6 +901,13 @@ impl SignalingServer {
                 }
             }
         }
+        {
+            let mut subs = self.subscriptions.write().await;
+            subs.remove(peer_id);
+            for (_, set) in subs.iter_mut() {
+                set.remove(peer_id);
+            }
+        }
     }
 }
 
@@ -778,6 +923,7 @@ impl Clone for SignalingServer {
             ping_interval_secs: std::sync::atomic::AtomicUsize::new(self.ping_interval_secs.load(std::sync::atomic::Ordering::Relaxed)),
             session_grace_period_secs: std::sync::atomic::AtomicUsize::new(self.session_grace_period_secs.load(std::sync::atomic::Ordering::Relaxed)),
             disconnected_sessions: self.disconnected_sessions.clone(),
+            subscriptions: self.subscriptions.clone(),
             cluster_publisher: tokio::sync::RwLock::new(None),
             webhook: tokio::sync::RwLock::new(None),
         }

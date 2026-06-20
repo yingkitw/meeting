@@ -25,6 +25,22 @@ pub enum ClientMessage {
     Breakout { name: String },
     #[serde(rename = "return")]
     Return,
+    #[serde(rename = "e2ee-key")]
+    E2EEKey { key: String },
+    #[serde(rename = "subscribe")]
+    Subscribe { peer_id: String },
+    #[serde(rename = "unsubscribe")]
+    Unsubscribe { peer_id: String },
+    #[serde(rename = "speaking")]
+    Speaking { active: bool },
+    #[serde(rename = "screen-share")]
+    ScreenShare { active: bool },
+    #[serde(rename = "layers")]
+    Layers { target: String, layers: Vec<String> },
+    #[serde(rename = "bandwidth")]
+    Bandwidth { target: String, bitrate: u32 },
+    #[serde(rename = "presence")]
+    Presence { display_name: Option<String>, role: Option<String>, avatar: Option<String> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,4 +82,16 @@ pub enum ServerMessage {
     Broadcast { peer_id: String, message: String },
     #[serde(rename = "data-channel")]
     DataChannel { peer_id: String, data: String },
+    #[serde(rename = "e2ee-key")]
+    E2EEKey { peer_id: String, key: String },
+    #[serde(rename = "speaking")]
+    Speaking { peer_id: String, active: bool },
+    #[serde(rename = "screen-share")]
+    ScreenShare { peer_id: String, active: bool },
+    #[serde(rename = "layers")]
+    Layers { peer_id: String, layers: Vec<String> },
+    #[serde(rename = "bandwidth")]
+    Bandwidth { peer_id: String, bitrate: u32 },
+    #[serde(rename = "presence")]
+    Presence { peer_id: String, display_name: Option<String>, role: Option<String>, avatar: Option<String> },
 }
