@@ -1,10 +1,10 @@
 [package]
 name = "meeting"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 authors = ["Ying Kit WONG"]
 description = "A WebRTC signaling server for real-time communication"
-license = "MIT"
+license = "Apache-2.0"
 homepage = "https://github.com/yingkitw/meeting"
 repository = "https://github.com/yingkitw/meeting"
 documentation = "https://docs.rs/meeting"
