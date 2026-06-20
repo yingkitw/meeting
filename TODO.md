@@ -43,6 +43,7 @@
 - [x] Moderator kick via WebSocket message (room-level, not just admin HTTP)
 - [x] Waiting room / lobby with admit/deny flow
 - [x] Raised hand / reaction signaling (emoji reactions, hand raised)
+- [x] Audit / optimization pass (deduplicate signaling logic, fix clippy warnings, remove dead code)
 
 ## In Progress
 
