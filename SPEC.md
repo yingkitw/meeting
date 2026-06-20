@@ -117,6 +117,7 @@ All server messages include a `version: number` field (current: `1`).
 - Exceeding the per-peer rate limit (100 messages/sec) returns `rate limited`
 - Joining a room that has reached its size limit returns `room full`
 - Joining a locked room returns `room is locked`
+- Sending a message exceeding `max_message_size` returns `message too large` and the connection is closed
 - Kicking a peer who is not in the same room returns `peer not found in room`
 - Admitting or denying a peer who is not waiting returns `peer not waiting`
 

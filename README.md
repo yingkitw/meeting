@@ -64,6 +64,7 @@ Connect via WebSocket and send JSON messages:
 | `--turn-url` | - | TURN server URL (can be specified multiple times) |
 | `--turn-username` | - | TURN server username |
 | `--turn-credential` | - | TURN server credential |
+| `--max-message-size` | `65536` | Maximum WebSocket message size in bytes (0 = unlimited) |
 
 ## Features
 
@@ -71,6 +72,7 @@ Connect via WebSocket and send JSON messages:
 - **Room size limit** - Enforce maximum peers per room via `--max-room-size`
 - **Broadcast** - Send messages to all peers in a room
 - **Rate limiting** - Per-peer message rate limiting (100/sec window)
+- **Message size limits** - Configurable maximum WebSocket payload size via `--max-message-size` (default 64KB)
 - **Message history** - Late joiners receive up to 64 recent messages
 - **Metrics** - Atomic counters exposed via HTTP `/metrics` and `/metrics/prometheus`
 - **Admin dashboard** - HTTP endpoints to list rooms and kick peers

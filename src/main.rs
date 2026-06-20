@@ -65,6 +65,9 @@ struct Cli {
 
     #[arg(long, help = "TURN server credential")]
     turn_credential: Option<String>,
+
+    #[arg(long, default_value = "65536", help = "Maximum WebSocket message size in bytes (0 = unlimited)")]
+    max_message_size: usize,
 }
 
 #[tokio::main]
@@ -105,6 +108,7 @@ async fn main() -> std::io::Result<()> {
     server.set_max_room_size(cli.max_room_size);
     server.set_ping_interval(cli.ping_interval);
     server.set_session_grace_period(cli.session_grace_period);
+    server.set_max_message_size(cli.max_message_size);
 
     let mut ice_servers = vec![serde_json::json!({"urls": "stun:stun.l.google.com:19302"})];
     for url in &cli.turn_url {

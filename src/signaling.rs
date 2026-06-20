@@ -37,6 +37,7 @@ pub struct SignalingServer {
     rate_limiter: Arc<RateLimiter>,
     auth: Arc<RoomAuth>,
     max_room_size: std::sync::atomic::AtomicUsize,
+    max_message_size: std::sync::atomic::AtomicUsize,
     ping_interval_secs: std::sync::atomic::AtomicUsize,
     session_grace_period_secs: std::sync::atomic::AtomicUsize,
     disconnected_sessions: Arc<tokio::sync::RwLock<std::collections::HashMap<PeerId, DisconnectedSession>>>,
@@ -62,6 +63,7 @@ impl SignalingServer {
             rate_limiter: Arc::new(RateLimiter::new()),
             auth: Arc::new(RoomAuth::new()),
             max_room_size: std::sync::atomic::AtomicUsize::new(0),
+            max_message_size: std::sync::atomic::AtomicUsize::new(65536),
             ping_interval_secs: std::sync::atomic::AtomicUsize::new(0),
             session_grace_period_secs: std::sync::atomic::AtomicUsize::new(0),
             disconnected_sessions: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
@@ -102,6 +104,10 @@ impl SignalingServer {
 
     pub fn set_max_room_size(&self, size: usize) {
         self.max_room_size.store(size, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn set_max_message_size(&self, size: usize) {
+        self.max_message_size.store(size, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn set_ping_interval(&self, secs: usize) {
@@ -231,6 +237,17 @@ impl SignalingServer {
                 msg = read.next() => {
                     match msg {
                         Some(Ok(Message::Text(text))) => {
+                            let max_size = self.max_message_size.load(std::sync::atomic::Ordering::Relaxed);
+                            if max_size > 0 && text.len() > max_size {
+                                let err = ServerMessage::Error {
+                                    message: format!("message too large: maximum {} bytes", max_size),
+                                };
+                                if let Ok(json) = Self::serialize_message(&err) {
+                                    let _ = write.send(Message::Text(json.into())).await;
+                                }
+                                let _ = write.send(Message::Close(None)).await;
+                                break;
+                            }
                             if !self.rate_limiter.allow(&peer_id).await {
                                 self.metrics.rate_limited();
                                 let _ = tx.send(ServerMessage::Error {
@@ -1177,6 +1194,7 @@ impl Clone for SignalingServer {
             rate_limiter: self.rate_limiter.clone(),
             auth: self.auth.clone(),
             max_room_size: std::sync::atomic::AtomicUsize::new(self.max_room_size.load(std::sync::atomic::Ordering::Relaxed)),
+            max_message_size: std::sync::atomic::AtomicUsize::new(self.max_message_size.load(std::sync::atomic::Ordering::Relaxed)),
             ping_interval_secs: std::sync::atomic::AtomicUsize::new(self.ping_interval_secs.load(std::sync::atomic::Ordering::Relaxed)),
             session_grace_period_secs: std::sync::atomic::AtomicUsize::new(self.session_grace_period_secs.load(std::sync::atomic::Ordering::Relaxed)),
             disconnected_sessions: self.disconnected_sessions.clone(),

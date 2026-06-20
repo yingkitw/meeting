@@ -48,6 +48,7 @@
 - [x] Room metadata HTTP API (set/get room title, description, settings via admin endpoints)
 - [x] Per-peer permissions / roles within rooms (moderator vs participant, can-kick, can-lock, etc.)
 - [x] TURN server configuration and integration in /config endpoint
+- [x] WebSocket message size limits (DoS prevention — limit max payload size per message)
 
 ## In Progress
 
@@ -62,3 +63,7 @@
 - [ ] Load balancing and region-based cascading
 - [ ] SDKs for Web, iOS, Android, React Native, Unity, Flutter
 - [ ] Server-to-server direct cascading (WebSocket/HTTP forwarding between instances without Redis)
+- [ ] Connection rate limiting per IP (prevent rapid connection abuse)
+- [ ] Room password hashing (currently stored plaintext in RoomAuth)
+- [ ] Room idle timeout / TTL (auto-destroy rooms after configurable idle time)
+- [ ] WebSocket permessage-deflate compression (reduce bandwidth for signaling messages)
