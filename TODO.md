@@ -66,4 +66,4 @@
 - [ ] Load balancing and region-based cascading
 - [ ] SDKs for Web, iOS, Android, React Native, Unity, Flutter
 - [ ] Server-to-server direct cascading (WebSocket/HTTP forwarding between instances without Redis)
-- [ ] WebSocket permessage-deflate compression (reduce bandwidth for signaling messages)
+- [ ] WebSocket permessage-deflate compression (blocked: tokio-tungstenite PR #251 open for 3+ years without merge)
