@@ -127,7 +127,7 @@ All server messages include a `version: number` field (current: `1`).
 | `GET`  | `/health`                | `{"status":"ok"}`                    | Health check                   |
 | `GET`  | `/metrics`               | `{"peers_connected":N,...}`          | Runtime counters (JSON)        |
 | `GET`  | `/metrics/prometheus`    | Prometheus text format                | Runtime counters (Prometheus)  |
-| `GET`  | `/config`                | `{"ice_servers":[...]}`              | TURN/STUN server list          |
+| `GET`  | `/config`                | `{"ice_servers":[...]}`              | ICE server list (STUN + optional TURN) |
 | `GET`  | `/admin/rooms`           | `[["room-id",["peer-id",...]],...]` | List all rooms with peers      |
 | `GET`  | `/admin/rooms/{room}`    | `{"room":"...","peers":[...],"size":N,"locked":bool,"lobby":bool,"waiting":[...],"metadata":...}` | Room details including metadata |
 | `POST` | `/admin/rooms/{room}/metadata` | `ok`                            | Set room metadata (arbitrary JSON string) |

@@ -44,6 +44,7 @@ pub struct SignalingServer {
     cluster_publisher: tokio::sync::RwLock<Option<ClusterPublisher>>,
     webhook: tokio::sync::RwLock<Option<WebhookClient>>,
     plugin_registry: std::sync::RwLock<Arc<PluginRegistry>>,
+    ice_servers: std::sync::RwLock<serde_json::Value>,
 }
 
 impl Default for SignalingServer {
@@ -68,7 +69,20 @@ impl SignalingServer {
             cluster_publisher: tokio::sync::RwLock::new(None),
             webhook: tokio::sync::RwLock::new(None),
             plugin_registry: std::sync::RwLock::new(Arc::new(PluginRegistry::new())),
+            ice_servers: std::sync::RwLock::new(serde_json::json!([
+                { "urls": "stun:stun.l.google.com:19302" }
+            ])),
         }
+    }
+
+    pub fn set_ice_servers(&self, servers: serde_json::Value) {
+        let mut guard = self.ice_servers.write().unwrap();
+        *guard = servers;
+    }
+
+    pub fn get_ice_servers(&self) -> serde_json::Value {
+        let guard = self.ice_servers.read().unwrap();
+        guard.clone()
     }
 
     pub fn set_plugin_registry(&self, registry: Arc<PluginRegistry>) {
@@ -1170,6 +1184,7 @@ impl Clone for SignalingServer {
             cluster_publisher: tokio::sync::RwLock::new(None),
             webhook: tokio::sync::RwLock::new(None),
             plugin_registry: std::sync::RwLock::new(self.plugin_registry.read().unwrap().clone()),
+            ice_servers: std::sync::RwLock::new(self.ice_servers.read().unwrap().clone()),
         }
     }
 }

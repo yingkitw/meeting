@@ -56,6 +56,15 @@ struct Cli {
 
     #[arg(long, help = "Enable the built-in LoggingPlugin")]
     enable_logging_plugin: bool,
+
+    #[arg(long, help = "TURN server URL (e.g., turn:turn.example.com:3478). Can be specified multiple times.")]
+    turn_url: Vec<String>,
+
+    #[arg(long, help = "TURN server username")]
+    turn_username: Option<String>,
+
+    #[arg(long, help = "TURN server credential")]
+    turn_credential: Option<String>,
 }
 
 #[tokio::main]
@@ -96,6 +105,23 @@ async fn main() -> std::io::Result<()> {
     server.set_max_room_size(cli.max_room_size);
     server.set_ping_interval(cli.ping_interval);
     server.set_session_grace_period(cli.session_grace_period);
+
+    let mut ice_servers = vec![serde_json::json!({"urls": "stun:stun.l.google.com:19302"})];
+    for url in &cli.turn_url {
+        let mut server = serde_json::json!({"urls": url});
+        if let Some(ref username) = cli.turn_username {
+            server["username"] = serde_json::Value::String(username.clone());
+        }
+        if let Some(ref credential) = cli.turn_credential {
+            server["credential"] = serde_json::Value::String(credential.clone());
+        }
+        ice_servers.push(server);
+    }
+    if !cli.turn_url.is_empty() {
+        server.set_ice_servers(serde_json::Value::Array(ice_servers));
+        info!("TURN servers configured: {:?}", cli.turn_url);
+    }
+
     if let Some(ref jwt_secret) = cli.jwt_secret {
         server.auth().set_jwt_secret(jwt_secret.clone()).await;
         info!("JWT authentication enabled");
@@ -215,9 +241,7 @@ async fn main() -> std::io::Result<()> {
                 http_json_response(&body)
             } else if path.starts_with("GET /config") {
                 let body = serde_json::json!({
-                    "ice_servers": [
-                        { "urls": "stun:stun.l.google.com:19302" }
-                    ]
+                    "ice_servers": server_http.get_ice_servers(),
                 });
                 http_json_response(&body.to_string())
             } else if path.starts_with("GET /metrics/prometheus") {

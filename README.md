@@ -61,6 +61,9 @@ Connect via WebSocket and send JSON messages:
 | `--jwt-secret` | - | Secret key for JWT token authentication |
 | `--webhook-url` | - | URL to POST webhook events to |
 | `--enable-logging-plugin` | - | Enable built-in plugin that logs all peer/room events |
+| `--turn-url` | - | TURN server URL (can be specified multiple times) |
+| `--turn-username` | - | TURN server username |
+| `--turn-credential` | - | TURN server credential |
 
 ## Features
 
@@ -71,7 +74,7 @@ Connect via WebSocket and send JSON messages:
 - **Message history** - Late joiners receive up to 64 recent messages
 - **Metrics** - Atomic counters exposed via HTTP `/metrics` and `/metrics/prometheus`
 - **Admin dashboard** - HTTP endpoints to list rooms and kick peers
-- **TURN/STUN config** - HTTP endpoint returning ICE server configuration
+- **TURN/STUN config** - HTTP `/config` endpoint returns ICE servers including a default STUN server; optional TURN servers can be configured via `--turn-url`, `--turn-username`, and `--turn-credential`
 - **TLS/WSS** - Optional secure WebSocket listener via rustls
 - **Ping/pong keepalive** - Configurable WebSocket ping interval
 - **Structured logging** - JSON log output via `--log-format json`

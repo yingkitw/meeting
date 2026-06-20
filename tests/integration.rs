@@ -60,9 +60,7 @@ async fn start_test_server() -> (tokio::task::JoinHandle<()>, u16, u16) {
                     http_json_response(&body)
                 } else if request_line.starts_with("GET /config") {
                     let body = serde_json::json!({
-                        "ice_servers": [
-                            { "urls": "stun:stun.l.google.com:19302" }
-                        ]
+                        "ice_servers": server_http.get_ice_servers(),
                     });
                     http_json_response(&body.to_string())
                 } else if request_line.starts_with("GET /metrics/prometheus") {
