@@ -289,6 +289,13 @@ impl SignalingServer {
                     }
                 }
 
+                if self.room_manager.is_locked(&room).await {
+                    let _ = tx.send(ServerMessage::Error {
+                        message: "room is locked".to_string(),
+                    });
+                    return Ok(());
+                }
+
                 let existing = self.room_manager.join(peer_id.clone(), room.clone()).await;
                 if is_new {
                     self.metrics.room_created();
@@ -525,6 +532,42 @@ impl SignalingServer {
                         let _ = tx.send(ServerMessage::Error {
                             message: "not in a breakout room".to_string(),
                         });
+                    }
+                }
+            }
+            ClientMessage::Lock => {
+                let room = {
+                    let peers = self.peers.read().await;
+                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
+                    handle.room.clone()
+                };
+                if let Some(room_id) = room {
+                    self.room_manager.lock_room(&room_id).await;
+                    let room_peers = self.room_manager.peers_in_room(&room_id).await;
+                    for other in room_peers {
+                        if let Some(handle) = self.peers.read().await.get(&other) {
+                            let _ = handle.tx.send(ServerMessage::Locked {
+                                room: room_id.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            ClientMessage::Unlock => {
+                let room = {
+                    let peers = self.peers.read().await;
+                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
+                    handle.room.clone()
+                };
+                if let Some(room_id) = room {
+                    self.room_manager.unlock_room(&room_id).await;
+                    let room_peers = self.room_manager.peers_in_room(&room_id).await;
+                    for other in room_peers {
+                        if let Some(handle) = self.peers.read().await.get(&other) {
+                            let _ = handle.tx.send(ServerMessage::Unlocked {
+                                room: room_id.clone(),
+                            });
+                        }
                     }
                 }
             }

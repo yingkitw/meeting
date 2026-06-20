@@ -41,6 +41,10 @@ pub enum ClientMessage {
     Bandwidth { target: String, bitrate: u32 },
     #[serde(rename = "presence")]
     Presence { display_name: Option<String>, role: Option<String>, avatar: Option<String> },
+    #[serde(rename = "lock")]
+    Lock,
+    #[serde(rename = "unlock")]
+    Unlock,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,4 +98,8 @@ pub enum ServerMessage {
     Bandwidth { peer_id: String, bitrate: u32 },
     #[serde(rename = "presence")]
     Presence { peer_id: String, display_name: Option<String>, role: Option<String>, avatar: Option<String> },
+    #[serde(rename = "locked")]
+    Locked { room: String },
+    #[serde(rename = "unlocked")]
+    Unlocked { room: String },
 }

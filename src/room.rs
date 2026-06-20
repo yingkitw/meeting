@@ -12,6 +12,7 @@ pub struct RoomManager {
     peer_rooms: RwLock<HashMap<PeerId, RoomId>>,
     history: RwLock<HashMap<RoomId, VecDeque<String>>>,
     parent_rooms: RwLock<HashMap<RoomId, RoomId>>,
+    locked_rooms: RwLock<HashSet<RoomId>>,
 }
 
 impl RoomManager {
@@ -53,6 +54,8 @@ impl RoomManager {
                 history.remove(&room);
                 let mut parents = self.parent_rooms.write().await;
                 parents.remove(&room);
+                let mut locked = self.locked_rooms.write().await;
+                locked.remove(&room);
             }
         }
         Some(room)
@@ -108,5 +111,20 @@ impl RoomManager {
     pub async fn parent_of(&self, room: &RoomId) -> Option<RoomId> {
         let parents = self.parent_rooms.read().await;
         parents.get(room).cloned()
+    }
+
+    pub async fn lock_room(&self, room: &RoomId) {
+        let mut locked = self.locked_rooms.write().await;
+        locked.insert(room.clone());
+    }
+
+    pub async fn unlock_room(&self, room: &RoomId) {
+        let mut locked = self.locked_rooms.write().await;
+        locked.remove(room);
+    }
+
+    pub async fn is_locked(&self, room: &RoomId) -> bool {
+        let locked = self.locked_rooms.read().await;
+        locked.contains(room)
     }
 }

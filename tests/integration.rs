@@ -1450,3 +1450,99 @@ async fn test_presence_respects_subscriptions() {
     let result = tokio::time::timeout(tokio::time::Duration::from_secs(1), recv_msg(&mut peer_b)).await;
     assert!(result.is_err());
 }
+
+// ============================================================================
+// Room Lock / Unlock Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_lock_prevents_new_joins() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"lock-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let _peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"lock-room"}"#.into())).await.unwrap();
+    let b_joined = recv_msg(&mut peer_b).await;
+    let _peer_b_id = b_joined["peer_id"].as_str().unwrap().to_string();
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    // A locks the room
+    peer_a.send(Message::Text(r#"{"type":"lock"}"#.into())).await.unwrap();
+
+    // B should receive locked notification
+    let locked = recv_msg(&mut peer_b).await;
+    assert_eq!(locked["type"], "locked");
+    assert_eq!(locked["room"], "lock-room");
+
+    // C tries to join the locked room
+    let mut peer_c = ws_connect(ws_port).await;
+    peer_c.send(Message::Text(r#"{"type":"join","room":"lock-room"}"#.into())).await.unwrap();
+
+    let err = recv_msg(&mut peer_c).await;
+    assert_eq!(err["type"], "error");
+    assert!(err["message"].as_str().unwrap().contains("locked"));
+}
+
+#[tokio::test]
+async fn test_unlock_allows_new_joins() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"unlock-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let _peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"unlock-room"}"#.into())).await.unwrap();
+    let b_joined = recv_msg(&mut peer_b).await;
+    let _peer_b_id = b_joined["peer_id"].as_str().unwrap().to_string();
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    // A locks the room
+    peer_a.send(Message::Text(r#"{"type":"lock"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_b).await; // locked
+
+    // A unlocks the room
+    peer_a.send(Message::Text(r#"{"type":"unlock"}"#.into())).await.unwrap();
+
+    // B should receive unlocked notification
+    let unlocked = recv_msg(&mut peer_b).await;
+    assert_eq!(unlocked["type"], "unlocked");
+    assert_eq!(unlocked["room"], "unlock-room");
+
+    // C can now join
+    let mut peer_c = ws_connect(ws_port).await;
+    peer_c.send(Message::Text(r#"{"type":"join","room":"unlock-room"}"#.into())).await.unwrap();
+
+    let c_joined = recv_msg(&mut peer_c).await;
+    assert_eq!(c_joined["type"], "joined");
+    assert_eq!(c_joined["room"], "unlock-room");
+}
+
+#[tokio::test]
+async fn test_lock_cleared_when_room_empties() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"empty-lock-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_a).await; // joined
+
+    // Lock the room
+    peer_a.send(Message::Text(r#"{"type":"lock"}"#.into())).await.unwrap();
+
+    // Leave
+    peer_a.send(Message::Text(r#"{"type":"leave"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_a).await; // peer-left (self)
+
+    // Room is now empty and lock should be cleared
+    // B should be able to join
+    let mut peer_b = ws_connect(ws_port).await;
+    peer_b.send(Message::Text(r#"{"type":"join","room":"empty-lock-room"}"#.into())).await.unwrap();
+
+    let b_joined = recv_msg(&mut peer_b).await;
+    assert_eq!(b_joined["type"], "joined");
+}

@@ -14,6 +14,8 @@ pub enum SignalingError {
     VersionMismatch { expected: u32, got: u32 },
     #[error("serialization error: {0}")]
     Serialization(serde_json::Error),
+    #[error("room is locked: {0}")]
+    RoomLocked(String),
 }
 
 impl From<tokio_tungstenite::tungstenite::Error> for SignalingError {
