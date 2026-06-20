@@ -35,6 +35,7 @@
 - `simulcast layer negotiation` — Peers send targeted `layers {target, layers}` messages to request specific simulcast layers from a publisher (e.g., `["low", "mid", "high"]`). The server forwards these like offer/answer, enabling SVC layer negotiation in selective forwarding scenarios without media processing on the server.
 - `bandwidth signaling` — Peers send targeted `bandwidth {target, bitrate}` messages to report estimated available bandwidth (bps) to publishers. The server forwards these like offer/answer, enabling client-side adaptive bitrate without server-side media processing.
 - `presence signaling` — Peers broadcast `presence {display_name, role, avatar}` to share participant metadata with subscribed room peers, enabling rich UI (display names, moderator badges, avatars) without server-side media processing.
+- `room lock/unlock` — Any peer in a room can send `lock`/`unlock` to control whether new peers may join. Lock state is tracked per-room in `RoomManager` and automatically cleared when a room becomes empty. Joining a locked room returns an error.
 
 ## Concurrency Model
 - One `tokio::task` per WebSocket connection.
@@ -54,12 +55,13 @@
 10. Client sends `layers {target, layers}` to request specific simulcast layers from a publisher; the server forwards it to the target peer.
 11. Client sends `bandwidth {target, bitrate}` to report bandwidth constraints; the server forwards it to the target peer for adaptive bitrate decisions.
 12. Client sends `presence {display_name, role, avatar}` to broadcast participant metadata; the server relays it to subscribed room peers.
-13. Client sends `subscribe`/`unsubscribe` to control which peers' broadcast, e2ee-key, speaking, screen-share, and presence messages they receive.
-14. Client sends `breakout {name}` to create a sub-room; `RoomManager` records the parent relationship and moves the peer.
-15. Client sends `return` to move back to the parent room.
-16. Client disconnects or sends `leave`.
-17. If `--session-grace-period` is enabled and the peer was in a room, a delayed cleanup task is spawned. If the peer reconnects with a valid token within the grace period, the new WebSocket handle replaces the old one and `peer-reconnected` is broadcast instead of `peer-left`.
-18. Otherwise, server removes the peer from the room, broadcasts `peer-left`, and fires webhook `peer_left` / `room_destroyed`.
+13. Client sends `lock`/`unlock` to control whether new peers may join the current room. Existing room members receive `locked`/`unlocked` events.
+14. Client sends `subscribe`/`unsubscribe` to control which peers' broadcast, e2ee-key, speaking, screen-share, and presence messages they receive.
+15. Client sends `breakout {name}` to create a sub-room; `RoomManager` records the parent relationship and moves the peer.
+16. Client sends `return` to move back to the parent room.
+17. Client disconnects or sends `leave`.
+18. If `--session-grace-period` is enabled and the peer was in a room, a delayed cleanup task is spawned. If the peer reconnects with a valid token within the grace period, the new WebSocket handle replaces the old one and `peer-reconnected` is broadcast instead of `peer-left`.
+19. Otherwise, server removes the peer from the room, broadcasts `peer-left`, and fires webhook `peer_left` / `room_destroyed`. Lock state is cleared if the room becomes empty.
 
 ## Key Design Decisions
 - **No media processing**: This is a pure signaling server. Media never touches the server.

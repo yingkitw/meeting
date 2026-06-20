@@ -32,6 +32,8 @@ All client messages may include an optional `version` field (default: `1`).
 | `layers` | `target: string`, `layers: [string]`              | Request simulcast layers from a peer |
 | `bandwidth` | `target: string`, `bitrate: number`            | Report bandwidth / request bitrate from a peer |
 | `presence` | `display_name: string?`, `role: string?`, `avatar: string?` | Update participant metadata in room |
+| `lock` | —                                                    | Lock the current room (prevent new joins) |
+| `unlock` | —                                                  | Unlock the current room (allow new joins) |
 | `leave` | —                                                  | Leave the current room         |
 
 ### Server → Client
@@ -58,6 +60,8 @@ All server messages include a `version: number` field (current: `1`).
 | `layers` | `peer_id: string`, `layers: [string]` | Peer simulcast layer request |
 | `bandwidth` | `peer_id: string`, `bitrate: number` | Peer bandwidth report/request |
 | `presence` | `peer_id: string`, `display_name: string?`, `role: string?`, `avatar: string?` | Peer metadata update |
+| `locked` | `room: string`                     | Room has been locked by a peer |
+| `unlocked` | `room: string`                   | Room has been unlocked by a peer |
 | `error`   | `message: string`                 | Server-side error              |
 
 ## Room Semantics
@@ -81,6 +85,8 @@ All server messages include a `version: number` field (current: `1`).
 - `layers { target, layers }` is a targeted message sent by a subscriber to a publisher to request specific simulcast layers (e.g., `["low", "mid", "high"]`), enabling SVC layer negotiation in selective forwarding scenarios
 - `bandwidth { target, bitrate }` is a targeted message for adaptive bitrate signaling. Subscribers report estimated available bandwidth (bps) to publishers, enabling clients to adjust encoding quality without server-side media processing
 - `presence { display_name, role, avatar }` broadcasts participant metadata (display name, role, avatar URL) to subscribed room peers, enabling rich UI without server-side media processing
+- `lock` locks the current room, preventing new peers from joining until `unlock` is sent. Existing room members receive a `locked` event. Lock state is automatically cleared when the room becomes empty
+- `unlock` unlocks the current room, allowing new joins again. Existing room members receive an `unlocked` event
 - When a peer leaves or disconnects, their subscription entries are cleaned up
 
 ## Error Handling
@@ -90,6 +96,7 @@ All server messages include a `version: number` field (current: `1`).
 - Joining a password-protected room with an incorrect or missing password returns `unauthorized`
 - Exceeding the per-peer rate limit (100 messages/sec) returns `rate limited`
 - Joining a room that has reached its size limit returns `room full`
+- Joining a locked room returns `room is locked`
 
 ## HTTP Endpoints
 

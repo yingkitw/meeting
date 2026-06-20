@@ -39,13 +39,13 @@
 - [x] Simulcast / SVC layer negotiation signaling
 - [x] Adaptive bitrate and bandwidth estimation signaling
 - [x] Participant metadata / presence signaling (display name, role, avatar)
+- [x] Room lock / unlock signaling (prevent new joins mid-session)
 
 ## In Progress
 
 ## Pending
 
 ## Ideas / Brainstorming
-- [ ] Room lock / unlock signaling (prevent new joins mid-session)
 - [ ] Moderator kick via WebSocket message (room-level, not just admin HTTP)
 - [ ] Waiting room / lobby with admit/deny flow
 - [ ] Raised hand / reaction signaling (emoji reactions, hand raised)
