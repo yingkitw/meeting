@@ -1546,3 +1546,84 @@ async fn test_lock_cleared_when_room_empties() {
     let b_joined = recv_msg(&mut peer_b).await;
     assert_eq!(b_joined["type"], "joined");
 }
+
+// ============================================================================
+// Moderator Kick Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_kick_removes_peer_from_room() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"kick-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let _peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"kick-room"}"#.into())).await.unwrap();
+    let b_joined = recv_msg(&mut peer_b).await;
+    let peer_b_id = b_joined["peer_id"].as_str().unwrap().to_string();
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    // A kicks B
+    peer_a.send(Message::Text(
+        format!(r#"{{"type":"kick","peer_id":"{}"}}"#, peer_b_id).into()
+    )).await.unwrap();
+
+    // B should receive kick notification
+    let kicked = recv_msg(&mut peer_b).await;
+    assert_eq!(kicked["type"], "kick");
+
+    // A should receive kicked event
+    let kicked_event = recv_msg(&mut peer_a).await;
+    assert_eq!(kicked_event["type"], "kicked");
+    assert_eq!(kicked_event["peer_id"], peer_b_id);
+}
+
+#[tokio::test]
+async fn test_kick_unknown_peer_returns_error() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"kick-err-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_a).await; // joined
+
+    peer_a.send(Message::Text(
+        r#"{"type":"kick","peer_id":"ghost-peer"}"#.into()
+    )).await.unwrap();
+
+    let err = recv_msg(&mut peer_a).await;
+    assert_eq!(err["type"], "error");
+    assert!(err["message"].as_str().unwrap().contains("not found"));
+}
+
+#[tokio::test]
+async fn test_kicked_peer_can_rejoin() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"rejoin-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let _peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"rejoin-room"}"#.into())).await.unwrap();
+    let b_joined = recv_msg(&mut peer_b).await;
+    let peer_b_id = b_joined["peer_id"].as_str().unwrap().to_string();
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    // A kicks B
+    peer_a.send(Message::Text(
+        format!(r#"{{"type":"kick","peer_id":"{}"}}"#, peer_b_id).into()
+    )).await.unwrap();
+
+    let _ = recv_msg(&mut peer_b).await; // kick
+    let _ = recv_msg(&mut peer_a).await; // kicked event
+
+    // B needs a new WebSocket connection after being kicked
+    let mut peer_b = ws_connect(ws_port).await;
+    peer_b.send(Message::Text(r#"{"type":"join","room":"rejoin-room"}"#.into())).await.unwrap();
+    let rejoined = recv_msg(&mut peer_b).await;
+    assert_eq!(rejoined["type"], "joined");
+}

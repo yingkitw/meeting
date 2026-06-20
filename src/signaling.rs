@@ -207,7 +207,13 @@ impl SignalingServer {
                 }
                 msg = rx.recv() => {
                     match msg {
-                        Some(ServerMessage::Kick { .. }) => break,
+                        Some(ServerMessage::Kick { reason }) => {
+                            let json = Self::serialize_message(&ServerMessage::Kick { reason })?;
+                            self.metrics.message_sent();
+                            let _ = write.send(Message::Text(json.into())).await;
+                            let _ = write.send(Message::Close(None)).await;
+                            break;
+                        }
                         Some(server_msg) => {
                             let json = Self::serialize_message(&server_msg)?;
                             self.metrics.message_sent();
@@ -661,6 +667,65 @@ impl SignalingServer {
                             && let Some(handle) = self.peers.read().await.get(&other)
                         {
                             let _ = handle.tx.send(msg.clone());
+                        }
+                    }
+                }
+            }
+            ClientMessage::Kick { peer_id: target } => {
+                let room = {
+                    let peers = self.peers.read().await;
+                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
+                    handle.room.clone()
+                };
+                if let Some(room_id) = room {
+                    // Verify target is in the same room
+                    let room_peers = self.room_manager.peers_in_room(&room_id).await;
+                    if !room_peers.contains(&target) {
+                        let _ = tx.send(ServerMessage::Error {
+                            message: format!("peer not found in room: {}", target),
+                        });
+                        return Ok(());
+                    }
+
+                    // Notify the kicked peer
+                    if let Some(handle) = self.peers.read().await.get(&target) {
+                        let _ = handle.tx.send(ServerMessage::Kick {
+                            reason: "kicked by room peer".to_string(),
+                        });
+                    }
+
+                    // Remove target from room and broadcast kicked event
+                    self.room_manager.leave(&target).await;
+                    {
+                        let mut peers = self.peers.write().await;
+                        peers.remove(&target);
+                    }
+
+                    let remaining = self.room_manager.peers_in_room(&room_id).await;
+                    let is_empty = remaining.is_empty();
+                    if is_empty {
+                        self.metrics.room_destroyed();
+                    }
+                    let guard = self.webhook.read().await;
+                    if let Some(ref wh) = *guard {
+                        wh.peer_left(&room_id, &target).await;
+                        if is_empty {
+                            wh.room_destroyed(&room_id).await;
+                        }
+                    }
+                    for other in remaining {
+                        if let Some(handle) = self.peers.read().await.get(&other) {
+                            let _ = handle.tx.send(ServerMessage::Kicked {
+                                peer_id: target.clone(),
+                                reason: "kicked by room peer".to_string(),
+                            });
+                        }
+                    }
+                    {
+                        let mut subs = self.subscriptions.write().await;
+                        subs.remove(&target);
+                        for (_, set) in subs.iter_mut() {
+                            set.remove(&target);
                         }
                     }
                 }

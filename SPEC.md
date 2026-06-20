@@ -34,6 +34,7 @@ All client messages may include an optional `version` field (default: `1`).
 | `presence` | `display_name: string?`, `role: string?`, `avatar: string?` | Update participant metadata in room |
 | `lock` | —                                                    | Lock the current room (prevent new joins) |
 | `unlock` | —                                                  | Unlock the current room (allow new joins) |
+| `kick` | `peer_id: string`                                  | Remove a peer from the current room |
 | `leave` | —                                                  | Leave the current room         |
 
 ### Server → Client
@@ -62,6 +63,7 @@ All server messages include a `version: number` field (current: `1`).
 | `presence` | `peer_id: string`, `display_name: string?`, `role: string?`, `avatar: string?` | Peer metadata update |
 | `locked` | `room: string`                     | Room has been locked by a peer |
 | `unlocked` | `room: string`                   | Room has been unlocked by a peer |
+| `kicked` | `peer_id: string`, `reason: string` | A peer has been kicked from the room |
 | `error`   | `message: string`                 | Server-side error              |
 
 ## Room Semantics
@@ -87,6 +89,7 @@ All server messages include a `version: number` field (current: `1`).
 - `presence { display_name, role, avatar }` broadcasts participant metadata (display name, role, avatar URL) to subscribed room peers, enabling rich UI without server-side media processing
 - `lock` locks the current room, preventing new peers from joining until `unlock` is sent. Existing room members receive a `locked` event. Lock state is automatically cleared when the room becomes empty
 - `unlock` unlocks the current room, allowing new joins again. Existing room members receive an `unlocked` event
+- `kick { peer_id }` removes a peer from the current room. The kicked peer receives a `kick` message with a reason, followed by a WebSocket close. Remaining room members receive a `kicked` event. Kicked peers can rejoin the room with a new connection
 - When a peer leaves or disconnects, their subscription entries are cleaned up
 
 ## Error Handling
@@ -97,6 +100,7 @@ All server messages include a `version: number` field (current: `1`).
 - Exceeding the per-peer rate limit (100 messages/sec) returns `rate limited`
 - Joining a room that has reached its size limit returns `room full`
 - Joining a locked room returns `room is locked`
+- Kicking a peer who is not in the same room returns `peer not found in room`
 
 ## HTTP Endpoints
 

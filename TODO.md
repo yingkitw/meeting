@@ -40,13 +40,13 @@
 - [x] Adaptive bitrate and bandwidth estimation signaling
 - [x] Participant metadata / presence signaling (display name, role, avatar)
 - [x] Room lock / unlock signaling (prevent new joins mid-session)
+- [x] Moderator kick via WebSocket message (room-level, not just admin HTTP)
 
 ## In Progress
 
 ## Pending
 
 ## Ideas / Brainstorming
-- [ ] Moderator kick via WebSocket message (room-level, not just admin HTTP)
 - [ ] Waiting room / lobby with admit/deny flow
 - [ ] Raised hand / reaction signaling (emoji reactions, hand raised)
 - [ ] Media recording / egress (save WebRTC streams to file)
