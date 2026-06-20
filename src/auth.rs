@@ -26,9 +26,23 @@ impl RoomAuth {
         *guard = Some(secret);
     }
 
+    /// Hash a plaintext password with bcrypt and store it for the room.
     pub async fn set_password(&self, room: String, password: String) {
+        match bcrypt::hash(password, bcrypt::DEFAULT_COST) {
+            Ok(hash) => {
+                let mut passwords = self.passwords.write().await;
+                passwords.insert(room, hash);
+            }
+            Err(e) => {
+                tracing::warn!("Failed to hash password: {}", e);
+            }
+        }
+    }
+
+    /// Store a pre-hashed password directly (used for state restoration).
+    pub async fn restore_password(&self, room: String, hash: String) {
         let mut passwords = self.passwords.write().await;
-        passwords.insert(room, password);
+        passwords.insert(room, hash);
     }
 
     pub async fn is_authorized(&self, room: &str, password: Option<&str>, token: Option<&str>) -> bool {
@@ -41,7 +55,13 @@ impl RoomAuth {
         }
         let passwords = self.passwords.read().await;
         match passwords.get(room) {
-            Some(expected) => password == Some(expected.as_str()),
+            Some(hash) => {
+                if let Some(pwd) = password {
+                    bcrypt::verify(pwd, hash).unwrap_or(false)
+                } else {
+                    false
+                }
+            }
             None => true,
         }
     }

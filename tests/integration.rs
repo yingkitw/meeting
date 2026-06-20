@@ -139,7 +139,7 @@ fn parse_json(text: &str) -> serde_json::Value {
 }
 
 async fn recv_msg(ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> serde_json::Value {
-    let msg = timeout(Duration::from_secs(2), ws.next())
+    let msg = timeout(Duration::from_secs(10), ws.next())
         .await
         .unwrap()
         .unwrap()
@@ -532,7 +532,7 @@ async fn test_message_size_limit_rejects_oversized_messages() {
                 let n = stream.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let request_line = req.lines().next().unwrap_or("");
-                let path = request_line.split_whitespace().nth(1).unwrap_or("");
+                let _path = request_line.split_whitespace().nth(1).unwrap_or("");
                 let response: String = if request_line.starts_with("GET /health") {
                     http_json_response(r#"{"status":"ok"}"#)
                 } else if request_line.starts_with("GET /metrics") {

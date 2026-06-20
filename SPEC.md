@@ -113,7 +113,7 @@ All server messages include a `version: number` field (current: `1`).
 - Malformed JSON or unknown types return an `error` message
 - Missing fields return an `error` message
 - Sending to a nonexistent peer returns an `error` message
-- Joining a password-protected room with an incorrect or missing password returns `unauthorized`
+- Joining a password-protected room with an incorrect or missing password returns `unauthorized`. Room passwords are stored as bcrypt hashes, not plaintext
 - Exceeding the per-peer rate limit (100 messages/sec) returns `rate limited`
 - Joining a room that has reached its size limit returns `room full`
 - Joining a locked room returns `room is locked`

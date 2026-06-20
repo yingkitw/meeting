@@ -70,7 +70,7 @@ Connect via WebSocket and send JSON messages:
 
 ## Features
 
-- **Room management** - Create and join rooms with optional password protection
+- **Room management** - Create and join rooms with optional password protection. Passwords are stored as bcrypt hashes
 - **Room size limit** - Enforce maximum peers per room via `--max-room-size`
 - **Broadcast** - Send messages to all peers in a room
 - **Rate limiting** - Per-peer message rate limiting (100/sec window)

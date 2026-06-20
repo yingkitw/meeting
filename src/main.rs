@@ -174,7 +174,7 @@ async fn main() -> std::io::Result<()> {
             Ok(content) => {
                 if let Ok(map) = serde_json::from_str::<std::collections::HashMap<String, String>>(&content) {
                     for (room, password) in &map {
-                        server.auth().set_password(room.clone(), password.clone()).await;
+                        server.auth().restore_password(room.clone(), password.clone()).await;
                     }
                     info!("Restored {} room passwords from {}", map.len(), cli.state_file);
                 }
