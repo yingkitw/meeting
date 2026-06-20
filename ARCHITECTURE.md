@@ -36,9 +36,11 @@
 - `simulcast layer negotiation` — Peers send targeted `layers {target, layers}` messages to request specific simulcast layers from a publisher (e.g., `["low", "mid", "high"]`). The server forwards these like offer/answer, enabling SVC layer negotiation in selective forwarding scenarios without media processing on the server.
 - `bandwidth signaling` — Peers send targeted `bandwidth {target, bitrate}` messages to report estimated available bandwidth (bps) to publishers. The server forwards these like offer/answer, enabling client-side adaptive bitrate without server-side media processing.
 - `presence signaling` — Peers broadcast `presence {display_name, role, avatar}` to share participant metadata with subscribed room peers, enabling rich UI (display names, moderator badges, avatars) without server-side media processing.
-- `room lock/unlock` — Any peer in a room can send `lock`/`unlock` to control whether new peers may join. Lock state is tracked per-room in `RoomManager` and automatically cleared when a room becomes empty. Joining a locked room returns an error.
-- `moderator kick` — Any peer in a room can send `kick {peer_id}` to remove another peer from the room. The kicked peer receives a `kick` message followed by a WebSocket close. Remaining room members receive a `kicked` event. The kicked peer can rejoin with a new connection.
-- `waiting room / lobby` — Any peer in a room can enable lobby mode via `lobby {enabled}`. When lobby mode is active, new joiners are placed in a waiting queue instead of joining immediately. Room members receive `waiting {peer_id}` notifications and can `admit` or `deny` waiting peers. Admitted peers receive `joined` with history replay; denied peers receive a `denied` message. Waiting peers are cleaned up on disconnect or `leave`.
+- `room metadata` — Arbitrary JSON strings can be attached to rooms via HTTP admin endpoints (`POST /admin/rooms/{room}/metadata` and `DELETE /admin/rooms/{room}/metadata`). Metadata is returned in `GET /admin/rooms/{room}` and automatically cleaned up when the room becomes empty.
+- `room lock/unlock` — Moderators can send `lock`/`unlock` to control whether new peers may join. Non-moderators receive an error. Lock state is tracked per-room in `RoomManager` and automatically cleared when a room becomes empty. Joining a locked room returns an error.
+- `peer roles / moderator permissions` — The first peer to join a room is automatically assigned the `moderator` role; all subsequent joiners are `participant`s. The server enforces moderator-only restrictions on `lock`, `unlock`, `kick`, `lobby`, `admit`, and `deny`. Non-moderators attempting these actions receive an `error` with `moderator only`. The `joined` and `peer-joined` server messages include a `role` field so clients can display moderator badges.
+- `moderator kick` — Moderators can send `kick {peer_id}` to remove another peer from the room. The kicked peer receives a `kick` message followed by a WebSocket close. Remaining room members receive a `kicked` event. The kicked peer can rejoin with a new connection.
+- `waiting room / lobby` — Moderators can enable lobby mode via `lobby {enabled}`. When lobby mode is active, new joiners are placed in a waiting queue instead of joining immediately. Room members receive `waiting {peer_id}` notifications and moderators can `admit` or `deny` waiting peers. Admitted peers receive `joined` with history replay; denied peers receive a `denied` message. Waiting peers are cleaned up on disconnect or `leave`.
 - `raise hand / reaction signaling` — Peers report hand raise/lower status via `raise-hand {active}` and send emoji reactions via `reaction {emoji}`. The server relays these events to subscribed room peers, enabling "who wants to speak" indicators and real-time reactions without server-side media processing.
 
 ## Concurrency Model
@@ -52,7 +54,7 @@
 3. Plugin `on_connect` hook fires for all registered plugins.
 4. Client sends `join` (optionally with `password` or `token`).
 5. Plugin `on_client_message` hook fires. If any plugin returns an error, the message is rejected and an error is sent back to the client.
-6. `Auth` validates credentials. `RoomManager` adds the peer to the room and broadcasts `peer-joined`.
+6. `Auth` validates credentials. `RoomManager` adds the peer to the room, assigns the `moderator` role if they are the first peer or `participant` otherwise, and broadcasts `peer-joined` with the role.
 7. Plugin `on_peer_join` hook fires for the room.
 8. Webhook fires `room_created` (if new) and `peer_joined`.
 9. Client sends `offer`/`answer`/`ice`/`data-channel`/`e2ee-key`.
@@ -63,9 +65,9 @@
 14. Client sends `layers {target, layers}` to request specific simulcast layers from a publisher; the server forwards it to the target peer.
 15. Client sends `bandwidth {target, bitrate}` to report bandwidth constraints; the server forwards it to the target peer for adaptive bitrate decisions.
 16. Client sends `presence {display_name, role, avatar}` to broadcast participant metadata; the server relays it to subscribed room peers.
-17. Client sends `lock`/`unlock` to control whether new peers may join the current room. Existing room members receive `locked`/`unlocked` events.
-18. Client sends `kick {peer_id}` to remove a peer from the current room. The kicked peer receives a `kick` message and their connection is closed. Remaining room members receive a `kicked` event. Plugin `on_peer_leave` fires for the kicked peer.
-19. Client sends `lobby {enabled}` to toggle lobby mode for the current room. When enabled, new joiners are queued as waiting peers. Room members receive `waiting` notifications and can `admit` or `deny` them.
+17. Client sends `lock`/`unlock` to control whether new peers may join the current room. Moderator permission is enforced. Existing room members receive `locked`/`unlocked` events.
+18. Client sends `kick {peer_id}` to remove a peer from the current room. Moderator permission is enforced. The kicked peer receives a `kick` message and their connection is closed. Remaining room members receive a `kicked` event. Plugin `on_peer_leave` fires for the kicked peer.
+19. Client sends `lobby {enabled}` to toggle lobby mode for the current room. Moderator permission is enforced. When enabled, new joiners are queued as waiting peers. Room members receive `waiting` notifications and moderators can `admit` or `deny` them.
 20. Client sends `raise-hand {active}` to report hand raise/lower status; the server relays it to subscribed room peers for "who wants to speak" UI indicators.
 21. Client sends `reaction {emoji}` to send an emoji reaction; the server relays it to subscribed room peers for real-time reactions.
 22. Client sends `subscribe`/`unsubscribe` to control which peers' broadcast, e2ee-key, speaking, screen-share, presence, raise-hand, and reaction messages they receive.
@@ -74,7 +76,7 @@
 25. Client disconnects or sends `leave`.
 26. Plugin `on_peer_leave` fires when a peer leaves a room (explicit `leave`, `kick`, `breakout`, `return`, or disconnect cleanup).
 27. If `--session-grace-period` is enabled and the peer was in a room, a delayed cleanup task is spawned. If the peer reconnects with a valid token within the grace period, the new WebSocket handle replaces the old one and `peer-reconnected` is broadcast instead of `peer-left`.
-28. Otherwise, server removes the peer from the room, broadcasts `peer-left`, and fires webhook `peer_left` / `room_destroyed`. Lock state and lobby state are cleared if the room becomes empty.
+28. Otherwise, server removes the peer from the room, broadcasts `peer-left`, and fires webhook `peer_left` / `room_destroyed`. Lock state, lobby state, room metadata, and peer roles are cleared if the room becomes empty.
 29. Plugin `on_disconnect` hook fires when the WebSocket connection closes.
 
 ## Key Design Decisions

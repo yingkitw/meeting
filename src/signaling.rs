@@ -600,8 +600,7 @@ impl SignalingServer {
             }
             ClientMessage::Lock => {
                 if let Some(room_id) = self.peer_room(peer_id).await? {
-                    if !self.is_moderator(&room_id, peer_id).await {
-                        let _ = tx.send(ServerMessage::Error { message: "moderator only".to_string() });
+                    if !self.require_moderator(&room_id, peer_id, tx).await {
                         return Ok(());
                     }
                     self.room_manager.lock_room(&room_id).await;
@@ -617,8 +616,7 @@ impl SignalingServer {
             }
             ClientMessage::Unlock => {
                 if let Some(room_id) = self.peer_room(peer_id).await? {
-                    if !self.is_moderator(&room_id, peer_id).await {
-                        let _ = tx.send(ServerMessage::Error { message: "moderator only".to_string() });
+                    if !self.require_moderator(&room_id, peer_id, tx).await {
                         return Ok(());
                     }
                     self.room_manager.unlock_room(&room_id).await;
@@ -683,8 +681,7 @@ impl SignalingServer {
             }
             ClientMessage::Kick { peer_id: target } => {
                 if let Some(room_id) = self.peer_room(peer_id).await? {
-                    if !self.is_moderator(&room_id, peer_id).await {
-                        let _ = tx.send(ServerMessage::Error { message: "moderator only".to_string() });
+                    if !self.require_moderator(&room_id, peer_id, tx).await {
                         return Ok(());
                     }
                     // Verify target is in the same room
@@ -742,8 +739,7 @@ impl SignalingServer {
             }
             ClientMessage::Lobby { enabled } => {
                 if let Some(room_id) = self.peer_room(peer_id).await? {
-                    if !self.is_moderator(&room_id, peer_id).await {
-                        let _ = tx.send(ServerMessage::Error { message: "moderator only".to_string() });
+                    if !self.require_moderator(&room_id, peer_id, tx).await {
                         return Ok(());
                     }
                     if enabled {
@@ -755,8 +751,7 @@ impl SignalingServer {
             }
             ClientMessage::Admit { peer_id: target } => {
                 if let Some(room_id) = self.peer_room(peer_id).await? {
-                    if !self.is_moderator(&room_id, peer_id).await {
-                        let _ = tx.send(ServerMessage::Error { message: "moderator only".to_string() });
+                    if !self.require_moderator(&room_id, peer_id, tx).await {
                         return Ok(());
                     }
                     if !self.room_manager.is_waiting(&room_id, &target).await {
@@ -820,8 +815,7 @@ impl SignalingServer {
             }
             ClientMessage::Deny { peer_id: target } => {
                 if let Some(room_id) = self.peer_room(peer_id).await? {
-                    if !self.is_moderator(&room_id, peer_id).await {
-                        let _ = tx.send(ServerMessage::Error { message: "moderator only".to_string() });
+                    if !self.require_moderator(&room_id, peer_id, tx).await {
                         return Ok(());
                     }
                     if !self.room_manager.is_waiting(&room_id, &target).await {
@@ -1036,6 +1030,15 @@ impl SignalingServer {
         match role {
             PeerRole::Moderator => "moderator".to_string(),
             PeerRole::Participant => "participant".to_string(),
+        }
+    }
+
+    async fn require_moderator(&self, room: &RoomId, peer: &PeerId, tx: &tokio::sync::mpsc::UnboundedSender<ServerMessage>) -> bool {
+        if !self.is_moderator(room, peer).await {
+            let _ = tx.send(ServerMessage::Error { message: "moderator only".to_string() });
+            false
+        } else {
+            true
         }
     }
 
