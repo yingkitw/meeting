@@ -47,6 +47,12 @@ pub enum ClientMessage {
     Unlock,
     #[serde(rename = "kick")]
     Kick { peer_id: String },
+    #[serde(rename = "lobby")]
+    Lobby { enabled: bool },
+    #[serde(rename = "admit")]
+    Admit { peer_id: String },
+    #[serde(rename = "deny")]
+    Deny { peer_id: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,4 +112,8 @@ pub enum ServerMessage {
     Unlocked { room: String },
     #[serde(rename = "kicked")]
     Kicked { peer_id: String, reason: String },
+    #[serde(rename = "waiting")]
+    Waiting { peer_id: String },
+    #[serde(rename = "denied")]
+    Denied { reason: String },
 }

@@ -1627,3 +1627,130 @@ async fn test_kicked_peer_can_rejoin() {
     let rejoined = recv_msg(&mut peer_b).await;
     assert_eq!(rejoined["type"], "joined");
 }
+
+// ============================================================================
+// Waiting Room / Lobby Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_lobby_mode_queues_new_joins() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"lobby-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let _peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    // A enables lobby mode
+    peer_a.send(Message::Text(r#"{"type":"lobby","enabled":true}"#.into())).await.unwrap();
+
+    // B tries to join
+    peer_b.send(Message::Text(r#"{"type":"join","room":"lobby-room"}"#.into())).await.unwrap();
+
+    // A should receive waiting notification
+    let waiting = recv_msg(&mut peer_a).await;
+    assert_eq!(waiting["type"], "waiting");
+    let peer_b_id = waiting["peer_id"].as_str().unwrap().to_string();
+
+    // B should also receive waiting acknowledgment
+    let b_waiting = recv_msg(&mut peer_b).await;
+    assert_eq!(b_waiting["type"], "waiting");
+    assert_eq!(b_waiting["peer_id"], peer_b_id);
+}
+
+#[tokio::test]
+async fn test_admit_moves_waiting_peer_to_room() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"admit-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_a.send(Message::Text(r#"{"type":"lobby","enabled":true}"#.into())).await.unwrap();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"admit-room"}"#.into())).await.unwrap();
+    let waiting = recv_msg(&mut peer_a).await;
+    let peer_b_id = waiting["peer_id"].as_str().unwrap().to_string();
+    let _ = recv_msg(&mut peer_b).await; // waiting ack
+
+    // A admits B
+    peer_a.send(Message::Text(
+        format!(r#"{{"type":"admit","peer_id":"{}"}}"#, peer_b_id).into()
+    )).await.unwrap();
+
+    // B should receive joined
+    let b_joined = recv_msg(&mut peer_b).await;
+    assert_eq!(b_joined["type"], "joined");
+    assert_eq!(b_joined["room"], "admit-room");
+
+    // A should receive peer-joined
+    let peer_joined = recv_msg(&mut peer_a).await;
+    assert_eq!(peer_joined["type"], "peer-joined");
+    assert_eq!(peer_joined["peer_id"], peer_b_id);
+}
+
+#[tokio::test]
+async fn test_deny_removes_waiting_peer() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"deny-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let _peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_a.send(Message::Text(r#"{"type":"lobby","enabled":true}"#.into())).await.unwrap();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"deny-room"}"#.into())).await.unwrap();
+    let waiting = recv_msg(&mut peer_a).await;
+    let peer_b_id = waiting["peer_id"].as_str().unwrap().to_string();
+    let _ = recv_msg(&mut peer_b).await; // waiting ack
+
+    // A denies B
+    peer_a.send(Message::Text(
+        format!(r#"{{"type":"deny","peer_id":"{}"}}"#, peer_b_id).into()
+    )).await.unwrap();
+
+    // B should receive denied
+    let denied = recv_msg(&mut peer_b).await;
+    assert_eq!(denied["type"], "denied");
+    assert!(denied["reason"].as_str().unwrap().contains("denied"));
+}
+
+#[tokio::test]
+async fn test_waiting_peer_leave_removes_from_queue() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"leave-wait-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let _peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_a.send(Message::Text(r#"{"type":"lobby","enabled":true}"#.into())).await.unwrap();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"leave-wait-room"}"#.into())).await.unwrap();
+    let waiting = recv_msg(&mut peer_a).await;
+    let peer_b_id = waiting["peer_id"].as_str().unwrap().to_string();
+    let _ = recv_msg(&mut peer_b).await; // waiting ack
+
+    // B leaves while waiting
+    peer_b.send(Message::Text(r#"{"type":"leave"}"#.into())).await.unwrap();
+
+    // A should receive peer-left for B
+    let peer_left = recv_msg(&mut peer_a).await;
+    assert_eq!(peer_left["type"], "peer-left");
+    assert_eq!(peer_left["peer_id"], peer_b_id);
+
+    // A should not be able to admit B anymore
+    peer_a.send(Message::Text(
+        format!(r#"{{"type":"admit","peer_id":"{}"}}"#, peer_b_id).into()
+    )).await.unwrap();
+
+    let err = recv_msg(&mut peer_a).await;
+    assert_eq!(err["type"], "error");
+    assert!(err["message"].as_str().unwrap().contains("not waiting"));
+}

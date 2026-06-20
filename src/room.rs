@@ -13,6 +13,9 @@ pub struct RoomManager {
     history: RwLock<HashMap<RoomId, VecDeque<String>>>,
     parent_rooms: RwLock<HashMap<RoomId, RoomId>>,
     locked_rooms: RwLock<HashSet<RoomId>>,
+    lobby_rooms: RwLock<HashSet<RoomId>>,
+    waiting_peers: RwLock<HashMap<RoomId, HashSet<PeerId>>>,
+    waiting_peer_rooms: RwLock<HashMap<PeerId, RoomId>>,
 }
 
 impl RoomManager {
@@ -56,6 +59,10 @@ impl RoomManager {
                 parents.remove(&room);
                 let mut locked = self.locked_rooms.write().await;
                 locked.remove(&room);
+                let mut lobby = self.lobby_rooms.write().await;
+                lobby.remove(&room);
+                let mut waiting = self.waiting_peers.write().await;
+                waiting.remove(&room);
             }
         }
         Some(room)
@@ -126,5 +133,62 @@ impl RoomManager {
     pub async fn is_locked(&self, room: &RoomId) -> bool {
         let locked = self.locked_rooms.read().await;
         locked.contains(room)
+    }
+
+    pub async fn enable_lobby(&self, room: &RoomId) {
+        let mut lobby = self.lobby_rooms.write().await;
+        lobby.insert(room.clone());
+    }
+
+    pub async fn disable_lobby(&self, room: &RoomId) {
+        let mut lobby = self.lobby_rooms.write().await;
+        lobby.remove(room);
+    }
+
+    pub async fn is_lobby(&self, room: &RoomId) -> bool {
+        let lobby = self.lobby_rooms.read().await;
+        lobby.contains(room)
+    }
+
+    pub async fn add_waiting(&self, room: &RoomId, peer: PeerId) {
+        let mut waiting = self.waiting_peers.write().await;
+        waiting.entry(room.clone()).or_default().insert(peer.clone());
+        let mut waiting_rooms = self.waiting_peer_rooms.write().await;
+        waiting_rooms.insert(peer, room.clone());
+    }
+
+    pub async fn remove_waiting(&self, room: &RoomId, peer: &PeerId) {
+        let mut waiting = self.waiting_peers.write().await;
+        if let Some(set) = waiting.get_mut(room) {
+            set.remove(peer);
+            if set.is_empty() {
+                waiting.remove(room);
+            }
+        }
+        let mut waiting_rooms = self.waiting_peer_rooms.write().await;
+        waiting_rooms.remove(peer);
+    }
+
+    pub async fn is_waiting(&self, room: &RoomId, peer: &PeerId) -> bool {
+        let waiting = self.waiting_peers.read().await;
+        waiting.get(room).map(|s| s.contains(peer)).unwrap_or(false)
+    }
+
+    pub async fn waiting_in_room(&self, room: &RoomId) -> Vec<PeerId> {
+        let waiting = self.waiting_peers.read().await;
+        waiting.get(room).map(|s| s.iter().cloned().collect()).unwrap_or_default()
+    }
+
+    pub async fn waiting_room_of(&self, peer: &PeerId) -> Option<RoomId> {
+        let waiting_rooms = self.waiting_peer_rooms.read().await;
+        waiting_rooms.get(peer).cloned()
+    }
+
+    pub async fn leave_waiting(&self, peer: &PeerId) -> Option<RoomId> {
+        let room = self.waiting_room_of(peer).await;
+        if let Some(ref room_id) = room {
+            self.remove_waiting(room_id, peer).await;
+        }
+        room
     }
 }

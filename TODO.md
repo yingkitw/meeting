@@ -41,13 +41,13 @@
 - [x] Participant metadata / presence signaling (display name, role, avatar)
 - [x] Room lock / unlock signaling (prevent new joins mid-session)
 - [x] Moderator kick via WebSocket message (room-level, not just admin HTTP)
+- [x] Waiting room / lobby with admit/deny flow
 
 ## In Progress
 
 ## Pending
 
 ## Ideas / Brainstorming
-- [ ] Waiting room / lobby with admit/deny flow
 - [ ] Raised hand / reaction signaling (emoji reactions, hand raised)
 - [ ] Media recording / egress (save WebRTC streams to file)
 - [ ] SIP gateway integration for PSTN / phone calls

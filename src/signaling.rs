@@ -302,6 +302,22 @@ impl SignalingServer {
                     return Ok(());
                 }
 
+                if self.room_manager.is_lobby(&room).await {
+                    self.room_manager.add_waiting(&room, peer_id.clone()).await;
+                    let room_peers = self.room_manager.peers_in_room(&room).await;
+                    for other in room_peers {
+                        if let Some(handle) = self.peers.read().await.get(&other) {
+                            let _ = handle.tx.send(ServerMessage::Waiting {
+                                peer_id: peer_id.clone(),
+                            });
+                        }
+                    }
+                    let _ = tx.send(ServerMessage::Waiting {
+                        peer_id: peer_id.clone(),
+                    });
+                    return Ok(());
+                }
+
                 let existing = self.room_manager.join(peer_id.clone(), room.clone()).await;
                 if is_new {
                     self.metrics.room_created();
@@ -366,6 +382,18 @@ impl SignalingServer {
                     }
                     drop(peers);
 
+                    let room_peers = self.room_manager.peers_in_room(&room).await;
+                    for other in room_peers {
+                        if let Some(handle) = self.peers.read().await.get(&other) {
+                            let _ = handle
+                                .tx
+                                .send(ServerMessage::PeerLeft {
+                                    peer_id: peer_id.clone(),
+                                });
+                        }
+                    }
+                } else if let Some(room) = self.room_manager.leave_waiting(peer_id).await {
+                    // Peer was waiting in a lobby; notify room members
                     let room_peers = self.room_manager.peers_in_room(&room).await;
                     for other in room_peers {
                         if let Some(handle) = self.peers.read().await.get(&other) {
@@ -730,6 +758,104 @@ impl SignalingServer {
                     }
                 }
             }
+            ClientMessage::Lobby { enabled } => {
+                let room = {
+                    let peers = self.peers.read().await;
+                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
+                    handle.room.clone()
+                };
+                if let Some(room_id) = room {
+                    if enabled {
+                        self.room_manager.enable_lobby(&room_id).await;
+                    } else {
+                        self.room_manager.disable_lobby(&room_id).await;
+                    }
+                }
+            }
+            ClientMessage::Admit { peer_id: target } => {
+                let room = {
+                    let peers = self.peers.read().await;
+                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
+                    handle.room.clone()
+                };
+                if let Some(room_id) = room {
+                    if !self.room_manager.is_waiting(&room_id, &target).await {
+                        let _ = tx.send(ServerMessage::Error {
+                            message: format!("peer not waiting: {}", target),
+                        });
+                        return Ok(());
+                    }
+
+                    self.room_manager.remove_waiting(&room_id, &target).await;
+                    let existing = self.room_manager.join(target.clone(), room_id.clone()).await;
+
+                    {
+                        let mut peers = self.peers.write().await;
+                        if let Some(handle) = peers.get_mut(&target) {
+                            handle.room = Some(room_id.clone());
+                        }
+                    }
+
+                    // Auto-subscribe
+                    {
+                        let mut subs = self.subscriptions.write().await;
+                        let mut new_peer_subs = std::collections::HashSet::new();
+                        for other in &existing {
+                            new_peer_subs.insert(other.clone());
+                            subs.entry(other.clone()).or_default().insert(target.clone());
+                        }
+                        subs.insert(target.clone(), new_peer_subs);
+                    }
+
+                    // Notify existing peers
+                    for other in &existing {
+                        if let Some(handle) = self.peers.read().await.get(other) {
+                            let _ = handle.tx.send(ServerMessage::PeerJoined {
+                                peer_id: target.clone(),
+                            });
+                        }
+                    }
+
+                    // Send joined to admitted peer
+                    if let Some(handle) = self.peers.read().await.get(&target) {
+                        let _ = handle.tx.send(ServerMessage::Joined {
+                            peer_id: target.clone(),
+                            room: room_id.clone(),
+                            peers: existing,
+                        });
+                    }
+
+                    // Replay history
+                    let history = self.room_manager.room_history(&room_id).await;
+                    if !history.is_empty() {
+                        if let Some(handle) = self.peers.read().await.get(&target) {
+                            let _ = handle.tx.send(ServerMessage::History { messages: history });
+                        }
+                    }
+                }
+            }
+            ClientMessage::Deny { peer_id: target } => {
+                let room = {
+                    let peers = self.peers.read().await;
+                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
+                    handle.room.clone()
+                };
+                if let Some(room_id) = room {
+                    if !self.room_manager.is_waiting(&room_id, &target).await {
+                        let _ = tx.send(ServerMessage::Error {
+                            message: format!("peer not waiting: {}", target),
+                        });
+                        return Ok(());
+                    }
+
+                    self.room_manager.remove_waiting(&room_id, &target).await;
+                    if let Some(handle) = self.peers.read().await.get(&target) {
+                        let _ = handle.tx.send(ServerMessage::Denied {
+                            reason: "denied by room peer".to_string(),
+                        });
+                    }
+                }
+            }
         }
 
         Ok(())
@@ -946,6 +1072,9 @@ impl SignalingServer {
         }
 
         let room = self.room_manager.leave(peer_id).await;
+        if room.is_none() {
+            self.room_manager.leave_waiting(peer_id).await;
+        }
         if let Some(room) = room {
             let room_peers = self.room_manager.peers_in_room(&room).await;
             let is_empty = room_peers.is_empty();
@@ -984,6 +1113,10 @@ impl SignalingServer {
         let room = self.room_manager.remove_peer(peer_id).await;
         peers.remove(peer_id);
         drop(peers);
+
+        if room.is_none() {
+            self.room_manager.leave_waiting(peer_id).await;
+        }
 
         if let Some(room) = room {
             let room_peers = self.room_manager.peers_in_room(&room).await;

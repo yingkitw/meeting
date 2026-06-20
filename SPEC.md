@@ -35,6 +35,9 @@ All client messages may include an optional `version` field (default: `1`).
 | `lock` | —                                                    | Lock the current room (prevent new joins) |
 | `unlock` | —                                                  | Unlock the current room (allow new joins) |
 | `kick` | `peer_id: string`                                  | Remove a peer from the current room |
+| `lobby` | `enabled: boolean`                                | Enable/disable lobby mode for the current room |
+| `admit` | `peer_id: string`                                   | Admit a waiting peer into the room |
+| `deny` | `peer_id: string`                                    | Deny a waiting peer from joining the room |
 | `leave` | —                                                  | Leave the current room         |
 
 ### Server → Client
@@ -64,6 +67,8 @@ All server messages include a `version: number` field (current: `1`).
 | `locked` | `room: string`                     | Room has been locked by a peer |
 | `unlocked` | `room: string`                   | Room has been unlocked by a peer |
 | `kicked` | `peer_id: string`, `reason: string` | A peer has been kicked from the room |
+| `waiting` | `peer_id: string`                  | A peer is waiting to join the room (lobby mode) |
+| `denied` | `reason: string`                    | A peer's join request was denied |
 | `error`   | `message: string`                 | Server-side error              |
 
 ## Room Semantics
@@ -90,6 +95,10 @@ All server messages include a `version: number` field (current: `1`).
 - `lock` locks the current room, preventing new peers from joining until `unlock` is sent. Existing room members receive a `locked` event. Lock state is automatically cleared when the room becomes empty
 - `unlock` unlocks the current room, allowing new joins again. Existing room members receive an `unlocked` event
 - `kick { peer_id }` removes a peer from the current room. The kicked peer receives a `kick` message with a reason, followed by a WebSocket close. Remaining room members receive a `kicked` event. Kicked peers can rejoin the room with a new connection
+- `lobby { enabled }` toggles lobby mode for the current room. When enabled, new joiners are placed in a waiting queue instead of joining immediately
+- `admit { peer_id }` moves a waiting peer into the room. The admitted peer receives `joined` and existing members receive `peer-joined`. Message history is replayed to the admitted peer
+- `deny { peer_id }` removes a waiting peer from the queue. The denied peer receives a `denied` message with a reason
+- When lobby mode is active, new joiners receive a `waiting` message (as acknowledgment) and room members receive `waiting { peer_id }` notifications
 - When a peer leaves or disconnects, their subscription entries are cleaned up
 
 ## Error Handling
@@ -101,6 +110,7 @@ All server messages include a `version: number` field (current: `1`).
 - Joining a room that has reached its size limit returns `room full`
 - Joining a locked room returns `room is locked`
 - Kicking a peer who is not in the same room returns `peer not found in room`
+- Admitting or denying a peer who is not waiting returns `peer not waiting`
 
 ## HTTP Endpoints
 
