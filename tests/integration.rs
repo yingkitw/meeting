@@ -1754,3 +1754,93 @@ async fn test_waiting_peer_leave_removes_from_queue() {
     assert_eq!(err["type"], "error");
     assert!(err["message"].as_str().unwrap().contains("not waiting"));
 }
+
+// ============================================================================
+// Raise Hand / Reaction Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_raise_hand_broadcast_to_room_peers() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"hand-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let _peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"hand-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_b).await; // joined
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    // A raises hand
+    peer_a.send(Message::Text(r#"{"type":"raise-hand","active":true}"#.into())).await.unwrap();
+
+    // B should receive raise-hand event
+    let hand = recv_msg(&mut peer_b).await;
+    assert_eq!(hand["type"], "raise-hand");
+    assert_eq!(hand["peer_id"], _peer_a_id);
+    assert_eq!(hand["active"], true);
+
+    // A lowers hand
+    peer_a.send(Message::Text(r#"{"type":"raise-hand","active":false}"#.into())).await.unwrap();
+
+    let hand_down = recv_msg(&mut peer_b).await;
+    assert_eq!(hand_down["type"], "raise-hand");
+    assert_eq!(hand_down["active"], false);
+}
+
+#[tokio::test]
+async fn test_reaction_broadcast_to_room_peers() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"react-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let _peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"react-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_b).await; // joined
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    // A sends a reaction
+    peer_a.send(Message::Text(r#"{"type":"reaction","emoji":"👍"}"#.into())).await.unwrap();
+
+    // B should receive reaction event
+    let react = recv_msg(&mut peer_b).await;
+    assert_eq!(react["type"], "reaction");
+    assert_eq!(react["peer_id"], _peer_a_id);
+    assert_eq!(react["emoji"], "👍");
+}
+
+#[tokio::test]
+async fn test_raise_hand_respects_subscriptions() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"hand-sub-room"}"#.into())).await.unwrap();
+    let a_joined = recv_msg(&mut peer_a).await;
+    let peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+
+    peer_b.send(Message::Text(r#"{"type":"join","room":"hand-sub-room"}"#.into())).await.unwrap();
+    let b_joined = recv_msg(&mut peer_b).await;
+    let peer_b_id = b_joined["peer_id"].as_str().unwrap().to_string();
+    let _ = recv_msg(&mut peer_a).await; // peer-joined
+
+    // B unsubscribes from A
+    peer_b.send(Message::Text(
+        format!(r#"{{"type":"unsubscribe","peer_id":"{}"}}"#, peer_a_id).into()
+    )).await.unwrap();
+
+    // A raises hand
+    peer_a.send(Message::Text(r#"{"type":"raise-hand","active":true}"#.into())).await.unwrap();
+
+    // Wait a short moment to ensure any message would have arrived
+    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+
+    // B should NOT receive raise-hand since unsubscribed
+    let result = timeout(Duration::from_millis(100), peer_b.next()).await;
+    assert!(result.is_err(), "peer_b should not receive raise-hand after unsubscribing");
+}

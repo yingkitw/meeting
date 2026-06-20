@@ -675,6 +675,44 @@ impl SignalingServer {
                     }
                 }
             }
+            ClientMessage::RaiseHand { active } => {
+                let room = {
+                    let peers = self.peers.read().await;
+                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
+                    handle.room.clone()
+                };
+                if let Some(room_id) = room {
+                    let room_peers = self.room_manager.peers_in_room(&room_id).await;
+                    let msg = ServerMessage::RaiseHand { peer_id: peer_id.clone(), active };
+                    for other in room_peers {
+                        if other != *peer_id
+                            && self.is_subscribed(&other, peer_id).await
+                            && let Some(handle) = self.peers.read().await.get(&other)
+                        {
+                            let _ = handle.tx.send(msg.clone());
+                        }
+                    }
+                }
+            }
+            ClientMessage::Reaction { emoji } => {
+                let room = {
+                    let peers = self.peers.read().await;
+                    let handle = peers.get(peer_id).ok_or_else(|| SignalingError::PeerNotFound(peer_id.clone()))?;
+                    handle.room.clone()
+                };
+                if let Some(room_id) = room {
+                    let room_peers = self.room_manager.peers_in_room(&room_id).await;
+                    let msg = ServerMessage::Reaction { peer_id: peer_id.clone(), emoji };
+                    for other in room_peers {
+                        if other != *peer_id
+                            && self.is_subscribed(&other, peer_id).await
+                            && let Some(handle) = self.peers.read().await.get(&other)
+                        {
+                            let _ = handle.tx.send(msg.clone());
+                        }
+                    }
+                }
+            }
             ClientMessage::Presence { display_name, role, avatar } => {
                 let room = {
                     let peers = self.peers.read().await;

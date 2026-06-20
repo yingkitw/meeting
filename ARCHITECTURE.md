@@ -38,6 +38,7 @@
 - `room lock/unlock` — Any peer in a room can send `lock`/`unlock` to control whether new peers may join. Lock state is tracked per-room in `RoomManager` and automatically cleared when a room becomes empty. Joining a locked room returns an error.
 - `moderator kick` — Any peer in a room can send `kick {peer_id}` to remove another peer from the room. The kicked peer receives a `kick` message followed by a WebSocket close. Remaining room members receive a `kicked` event. The kicked peer can rejoin with a new connection.
 - `waiting room / lobby` — Any peer in a room can enable lobby mode via `lobby {enabled}`. When lobby mode is active, new joiners are placed in a waiting queue instead of joining immediately. Room members receive `waiting {peer_id}` notifications and can `admit` or `deny` waiting peers. Admitted peers receive `joined` with history replay; denied peers receive a `denied` message. Waiting peers are cleaned up on disconnect or `leave`.
+- `raise hand / reaction signaling` — Peers report hand raise/lower status via `raise-hand {active}` and send emoji reactions via `reaction {emoji}`. The server relays these events to subscribed room peers, enabling "who wants to speak" indicators and real-time reactions without server-side media processing.
 
 ## Concurrency Model
 - One `tokio::task` per WebSocket connection.
@@ -60,12 +61,14 @@
 13. Client sends `lock`/`unlock` to control whether new peers may join the current room. Existing room members receive `locked`/`unlocked` events.
 14. Client sends `kick {peer_id}` to remove a peer from the current room. The kicked peer receives a `kick` message and their connection is closed. Remaining room members receive a `kicked` event.
 15. Client sends `lobby {enabled}` to toggle lobby mode for the current room. When enabled, new joiners are queued as waiting peers. Room members receive `waiting` notifications and can `admit` or `deny` them.
-16. Client sends `subscribe`/`unsubscribe` to control which peers' broadcast, e2ee-key, speaking, screen-share, and presence messages they receive.
-17. Client sends `breakout {name}` to create a sub-room; `RoomManager` records the parent relationship and moves the peer.
-18. Client sends `return` to move back to the parent room.
-19. Client disconnects or sends `leave`.
-20. If `--session-grace-period` is enabled and the peer was in a room, a delayed cleanup task is spawned. If the peer reconnects with a valid token within the grace period, the new WebSocket handle replaces the old one and `peer-reconnected` is broadcast instead of `peer-left`.
-21. Otherwise, server removes the peer from the room, broadcasts `peer-left`, and fires webhook `peer_left` / `room_destroyed`. Lock state and lobby state are cleared if the room becomes empty.
+16. Client sends `raise-hand {active}` to report hand raise/lower status; the server relays it to subscribed room peers for "who wants to speak" UI indicators.
+17. Client sends `reaction {emoji}` to send an emoji reaction; the server relays it to subscribed room peers for real-time reactions.
+18. Client sends `subscribe`/`unsubscribe` to control which peers' broadcast, e2ee-key, speaking, screen-share, presence, raise-hand, and reaction messages they receive.
+19. Client sends `breakout {name}` to create a sub-room; `RoomManager` records the parent relationship and moves the peer.
+20. Client sends `return` to move back to the parent room.
+21. Client disconnects or sends `leave`.
+22. If `--session-grace-period` is enabled and the peer was in a room, a delayed cleanup task is spawned. If the peer reconnects with a valid token within the grace period, the new WebSocket handle replaces the old one and `peer-reconnected` is broadcast instead of `peer-left`.
+23. Otherwise, server removes the peer from the room, broadcasts `peer-left`, and fires webhook `peer_left` / `room_destroyed`. Lock state and lobby state are cleared if the room becomes empty.
 
 ## Key Design Decisions
 - **No media processing**: This is a pure signaling server. Media never touches the server.

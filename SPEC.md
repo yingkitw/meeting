@@ -38,6 +38,8 @@ All client messages may include an optional `version` field (default: `1`).
 | `lobby` | `enabled: boolean`                                | Enable/disable lobby mode for the current room |
 | `admit` | `peer_id: string`                                   | Admit a waiting peer into the room |
 | `deny` | `peer_id: string`                                    | Deny a waiting peer from joining the room |
+| `raise-hand` | `active: boolean`                          | Raise or lower hand in the room |
+| `reaction` | `emoji: string`                              | Send an emoji reaction to the room |
 | `leave` | —                                                  | Leave the current room         |
 
 ### Server → Client
@@ -69,6 +71,8 @@ All server messages include a `version: number` field (current: `1`).
 | `kicked` | `peer_id: string`, `reason: string` | A peer has been kicked from the room |
 | `waiting` | `peer_id: string`                  | A peer is waiting to join the room (lobby mode) |
 | `denied` | `reason: string`                    | A peer's join request was denied |
+| `raise-hand` | `peer_id: string`, `active: boolean` | Peer raised or lowered hand |
+| `reaction` | `peer_id: string`, `emoji: string` | Peer sent an emoji reaction |
 | `error`   | `message: string`                 | Server-side error              |
 
 ## Room Semantics
@@ -99,6 +103,8 @@ All server messages include a `version: number` field (current: `1`).
 - `admit { peer_id }` moves a waiting peer into the room. The admitted peer receives `joined` and existing members receive `peer-joined`. Message history is replayed to the admitted peer
 - `deny { peer_id }` removes a waiting peer from the queue. The denied peer receives a `denied` message with a reason
 - When lobby mode is active, new joiners receive a `waiting` message (as acknowledgment) and room members receive `waiting { peer_id }` notifications
+- `raise-hand { active }` reports hand raise/lower status and is broadcast to subscribed room peers (useful for "who wants to speak" UI indicators)
+- `reaction { emoji }` sends an emoji reaction and is broadcast to subscribed room peers (useful for real-time reactions without chat)
 - When a peer leaves or disconnects, their subscription entries are cleaned up
 
 ## Error Handling

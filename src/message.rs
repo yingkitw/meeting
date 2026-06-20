@@ -53,6 +53,10 @@ pub enum ClientMessage {
     Admit { peer_id: String },
     #[serde(rename = "deny")]
     Deny { peer_id: String },
+    #[serde(rename = "raise-hand")]
+    RaiseHand { active: bool },
+    #[serde(rename = "reaction")]
+    Reaction { emoji: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,4 +120,8 @@ pub enum ServerMessage {
     Waiting { peer_id: String },
     #[serde(rename = "denied")]
     Denied { reason: String },
+    #[serde(rename = "raise-hand")]
+    RaiseHand { peer_id: String, active: bool },
+    #[serde(rename = "reaction")]
+    Reaction { peer_id: String, emoji: String },
 }
