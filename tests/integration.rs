@@ -966,7 +966,7 @@ async fn test_grace_period_expires_triggers_peer_left() {
 
     let _ = recv_msg(&mut peer_a).await;
     let welcome_b = recv_msg(&mut peer_b).await;
-    let peer_b_id = welcome_b["peer_id"].as_str().unwrap().to_string();
+    let _peer_b_id = welcome_b["peer_id"].as_str().unwrap().to_string();
 
     peer_a.send(Message::Text(r#"{"type":"join","room":"expire-room"}"#.into())).await.unwrap();
     let _ = recv_msg(&mut peer_a).await;
@@ -1000,7 +1000,7 @@ async fn test_breakout_room_isolation() {
     let peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
 
     peer_b.send(Message::Text(r#"{"type":"join","room":"main-room"}"#.into())).await.unwrap();
-    let b_joined = recv_msg(&mut peer_b).await;
+    let _b_joined = recv_msg(&mut peer_b).await;
     let _ = recv_msg(&mut peer_a).await; // peer-joined
 
     // A creates a breakout room
@@ -1138,7 +1138,7 @@ async fn test_unsubscribe_blocks_broadcast_from_sender() {
 
     peer_b.send(Message::Text(r#"{"type":"join","room":"sub-room"}"#.into())).await.unwrap();
     let b_joined = recv_msg(&mut peer_b).await;
-    let peer_b_id = b_joined["peer_id"].as_str().unwrap().to_string();
+    let _peer_b_id = b_joined["peer_id"].as_str().unwrap().to_string();
     let _ = recv_msg(&mut peer_a).await; // peer-joined
 
     // B unsubscribes from A
@@ -1406,7 +1406,7 @@ async fn test_presence_broadcast_to_room_peers() {
 
     peer_b.send(Message::Text(r#"{"type":"join","room":"presence-room"}"#.into())).await.unwrap();
     let b_joined = recv_msg(&mut peer_b).await;
-    let peer_b_id = b_joined["peer_id"].as_str().unwrap().to_string();
+    let _peer_b_id = b_joined["peer_id"].as_str().unwrap().to_string();
     let _ = recv_msg(&mut peer_a).await; // peer-joined
 
     // A sends presence update
@@ -1433,7 +1433,7 @@ async fn test_presence_respects_subscriptions() {
 
     peer_b.send(Message::Text(r#"{"type":"join","room":"presence-sub-room"}"#.into())).await.unwrap();
     let b_joined = recv_msg(&mut peer_b).await;
-    let peer_b_id = b_joined["peer_id"].as_str().unwrap().to_string();
+    let _peer_b_id = b_joined["peer_id"].as_str().unwrap().to_string();
     let _ = recv_msg(&mut peer_a).await; // peer-joined
 
     // B unsubscribes from A
@@ -1667,7 +1667,7 @@ async fn test_admit_moves_waiting_peer_to_room() {
 
     peer_a.send(Message::Text(r#"{"type":"join","room":"admit-room"}"#.into())).await.unwrap();
     let a_joined = recv_msg(&mut peer_a).await;
-    let peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
+    let _peer_a_id = a_joined["peer_id"].as_str().unwrap().to_string();
 
     peer_a.send(Message::Text(r#"{"type":"lobby","enabled":true}"#.into())).await.unwrap();
 
@@ -1826,7 +1826,7 @@ async fn test_raise_hand_respects_subscriptions() {
 
     peer_b.send(Message::Text(r#"{"type":"join","room":"hand-sub-room"}"#.into())).await.unwrap();
     let b_joined = recv_msg(&mut peer_b).await;
-    let peer_b_id = b_joined["peer_id"].as_str().unwrap().to_string();
+    let _peer_b_id = b_joined["peer_id"].as_str().unwrap().to_string();
     let _ = recv_msg(&mut peer_a).await; // peer-joined
 
     // B unsubscribes from A
