@@ -395,6 +395,7 @@ impl SignalingServer {
                             .tx
                             .send(ServerMessage::PeerJoined {
                                 peer_id: peer_id.clone(),
+                                role: self.peer_role(&room, peer_id).await.map(Self::role_string),
                             });
                     }
                 }
@@ -404,6 +405,7 @@ impl SignalingServer {
                     peer_id: peer_id.clone(),
                     room: room.clone(),
                     peers: existing,
+                    role: self.peer_role(&room, peer_id).await.map(Self::role_string),
                 });
 
                 // Replay message history for late joiner
@@ -531,6 +533,7 @@ impl SignalingServer {
                         if let Some(handle) = self.peers.read().await.get(other) {
                             let _ = handle.tx.send(ServerMessage::PeerJoined {
                                 peer_id: peer_id.clone(),
+                                role: self.peer_role(&breakout_room, peer_id).await.map(Self::role_string),
                             });
                         }
                     }
@@ -538,6 +541,7 @@ impl SignalingServer {
                         peer_id: peer_id.clone(),
                         room: breakout_room.clone(),
                         peers: existing,
+                        role: self.peer_role(&breakout_room, peer_id).await.map(Self::role_string),
                     });
                     self.plugins().on_peer_join(&breakout_room, peer_id).await;
                 }
@@ -576,6 +580,7 @@ impl SignalingServer {
                             if let Some(handle) = self.peers.read().await.get(other) {
                                 let _ = handle.tx.send(ServerMessage::PeerJoined {
                                     peer_id: peer_id.clone(),
+                                    role: self.peer_role(&parent, peer_id).await.map(Self::role_string),
                                 });
                             }
                         }
@@ -583,6 +588,7 @@ impl SignalingServer {
                             peer_id: peer_id.clone(),
                             room: parent.clone(),
                             peers: existing,
+                            role: self.peer_role(&parent, peer_id).await.map(Self::role_string),
                         });
                         self.plugins().on_peer_join(&parent, peer_id).await;
                     } else {
@@ -594,6 +600,10 @@ impl SignalingServer {
             }
             ClientMessage::Lock => {
                 if let Some(room_id) = self.peer_room(peer_id).await? {
+                    if !self.is_moderator(&room_id, peer_id).await {
+                        let _ = tx.send(ServerMessage::Error { message: "moderator only".to_string() });
+                        return Ok(());
+                    }
                     self.room_manager.lock_room(&room_id).await;
                     let room_peers = self.room_manager.peers_in_room(&room_id).await;
                     for other in room_peers {
@@ -607,6 +617,10 @@ impl SignalingServer {
             }
             ClientMessage::Unlock => {
                 if let Some(room_id) = self.peer_room(peer_id).await? {
+                    if !self.is_moderator(&room_id, peer_id).await {
+                        let _ = tx.send(ServerMessage::Error { message: "moderator only".to_string() });
+                        return Ok(());
+                    }
                     self.room_manager.unlock_room(&room_id).await;
                     let room_peers = self.room_manager.peers_in_room(&room_id).await;
                     for other in room_peers {
@@ -669,6 +683,10 @@ impl SignalingServer {
             }
             ClientMessage::Kick { peer_id: target } => {
                 if let Some(room_id) = self.peer_room(peer_id).await? {
+                    if !self.is_moderator(&room_id, peer_id).await {
+                        let _ = tx.send(ServerMessage::Error { message: "moderator only".to_string() });
+                        return Ok(());
+                    }
                     // Verify target is in the same room
                     let room_peers = self.room_manager.peers_in_room(&room_id).await;
                     if !room_peers.contains(&target) {
@@ -724,6 +742,10 @@ impl SignalingServer {
             }
             ClientMessage::Lobby { enabled } => {
                 if let Some(room_id) = self.peer_room(peer_id).await? {
+                    if !self.is_moderator(&room_id, peer_id).await {
+                        let _ = tx.send(ServerMessage::Error { message: "moderator only".to_string() });
+                        return Ok(());
+                    }
                     if enabled {
                         self.room_manager.enable_lobby(&room_id).await;
                     } else {
@@ -733,6 +755,10 @@ impl SignalingServer {
             }
             ClientMessage::Admit { peer_id: target } => {
                 if let Some(room_id) = self.peer_room(peer_id).await? {
+                    if !self.is_moderator(&room_id, peer_id).await {
+                        let _ = tx.send(ServerMessage::Error { message: "moderator only".to_string() });
+                        return Ok(());
+                    }
                     if !self.room_manager.is_waiting(&room_id, &target).await {
                         let _ = tx.send(ServerMessage::Error {
                             message: format!("peer not waiting: {}", target),
@@ -766,6 +792,7 @@ impl SignalingServer {
                         if let Some(handle) = self.peers.read().await.get(other) {
                             let _ = handle.tx.send(ServerMessage::PeerJoined {
                                 peer_id: target.clone(),
+                                role: self.peer_role(&room_id, &target).await.map(Self::role_string),
                             });
                         }
                     }
@@ -776,6 +803,7 @@ impl SignalingServer {
                             peer_id: target.clone(),
                             room: room_id.clone(),
                             peers: existing,
+                            role: self.peer_role(&room_id, &target).await.map(Self::role_string),
                         });
                     }
 
@@ -792,6 +820,10 @@ impl SignalingServer {
             }
             ClientMessage::Deny { peer_id: target } => {
                 if let Some(room_id) = self.peer_room(peer_id).await? {
+                    if !self.is_moderator(&room_id, peer_id).await {
+                        let _ = tx.send(ServerMessage::Error { message: "moderator only".to_string() });
+                        return Ok(());
+                    }
                     if !self.room_manager.is_waiting(&room_id, &target).await {
                         let _ = tx.send(ServerMessage::Error {
                             message: format!("peer not waiting: {}", target),
@@ -989,6 +1021,22 @@ impl SignalingServer {
 
     pub async fn clear_room_metadata(&self, room: &RoomId) {
         self.room_manager.clear_metadata(room).await;
+    }
+
+    pub async fn peer_role(&self, room: &RoomId, peer: &PeerId) -> Option<crate::room::PeerRole> {
+        self.room_manager.get_peer_role(room, peer).await
+    }
+
+    pub async fn is_moderator(&self, room: &RoomId, peer: &PeerId) -> bool {
+        self.room_manager.is_moderator(room, peer).await
+    }
+
+    fn role_string(role: crate::room::PeerRole) -> String {
+        use crate::room::PeerRole;
+        match role {
+            PeerRole::Moderator => "moderator".to_string(),
+            PeerRole::Participant => "participant".to_string(),
+        }
     }
 
     async fn delayed_cleanup_peer(&self, peer_id: &PeerId, grace_secs: usize) {

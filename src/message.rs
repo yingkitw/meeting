@@ -69,11 +69,17 @@ pub enum ServerMessage {
         peer_id: String,
         room: String,
         peers: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
     },
     #[serde(rename = "history")]
     History { messages: Vec<String> },
     #[serde(rename = "peer-joined")]
-    PeerJoined { peer_id: String },
+    PeerJoined {
+        peer_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+    },
     #[serde(rename = "peer-left")]
     PeerLeft { peer_id: String },
     #[serde(rename = "peer-reconnected")]

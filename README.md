@@ -81,6 +81,7 @@ Connect via WebSocket and send JSON messages:
 - **JWT authentication** - Token-based room access via `--jwt-secret`
 - **Webhook events** - HTTP callbacks for peer_joined, peer_left, room_created, room_destroyed
 - **Plugin architecture** - Extensible middleware hooks for connect, disconnect, messages, join, and leave events
+- **Per-peer roles** - First peer in a room becomes moderator; moderator-only actions for lock, unlock, kick, lobby, admit, deny
 - **Data channel relay** - Forward arbitrary data messages between peers
 - **Persistence** - Room passwords saved to `room_state.json` on shutdown and restored on startup
 - **Graceful shutdown** - Ctrl+C triggers clean state persistence

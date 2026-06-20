@@ -49,9 +49,9 @@ All server messages include a `version: number` field (current: `1`).
 | Type      | Fields                              | Description                    |
 |-----------|-------------------------------------|--------------------------------|
 | `welcome` | `peer_id: string`, `session_token: string` | Connection welcome (when reconnection is enabled) |
-| `joined`  | `peer_id: string`, `room: string`, `peers: [string]` | Room join confirmation |
+| `joined`  | `peer_id: string`, `room: string`, `peers: [string]`, `role: string?` | Room join confirmation |
 | `history` | `messages: [string]`                | Replay of recent room messages |
-| `peer-joined` | `peer_id: string`               | Another peer joined the room   |
+| `peer-joined` | `peer_id: string`, `role: string?` | Another peer joined the room   |
 | `peer-left`   | `peer_id: string`               | Another peer left the room     |
 | `peer-reconnected` | `peer_id: string`          | A peer reconnected after a brief disconnect |
 | `reconnected` | `peer_id: string`, `room: string`, `peers: [string]` | Session restore confirmation |
@@ -105,6 +105,8 @@ All server messages include a `version: number` field (current: `1`).
 - When lobby mode is active, new joiners receive a `waiting` message (as acknowledgment) and room members receive `waiting { peer_id }` notifications
 - `raise-hand { active }` reports hand raise/lower status and is broadcast to subscribed room peers (useful for "who wants to speak" UI indicators)
 - `reaction { emoji }` sends an emoji reaction and is broadcast to subscribed room peers (useful for real-time reactions without chat)
+- **Moderator role**: The first peer to join a room is automatically assigned the `moderator` role. All subsequent joiners are `participant`s
+- Moderator-only actions: `lock`, `unlock`, `kick`, `lobby`, `admit`, `deny`. Non-moderators attempting these actions receive an `error` with `moderator only`
 - When a peer leaves or disconnects, their subscription entries are cleaned up
 
 ## Error Handling

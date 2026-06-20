@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use tokio::sync::RwLock;
 
@@ -5,6 +6,13 @@ pub type PeerId = String;
 pub type RoomId = String;
 
 const HISTORY_SIZE: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PeerRole {
+    Participant,
+    Moderator,
+}
 
 #[derive(Debug, Default)]
 pub struct RoomManager {
@@ -17,6 +25,7 @@ pub struct RoomManager {
     waiting_peers: RwLock<HashMap<RoomId, HashSet<PeerId>>>,
     waiting_peer_rooms: RwLock<HashMap<PeerId, RoomId>>,
     metadata: RwLock<HashMap<RoomId, String>>,
+    peer_roles: RwLock<HashMap<RoomId, HashMap<PeerId, PeerRole>>>,
 }
 
 impl RoomManager {
@@ -38,10 +47,21 @@ impl RoomManager {
             }
         }
 
+        let is_new_room = !rooms.contains_key(&room);
         let entry = rooms.entry(room.clone()).or_default();
         let existing: Vec<PeerId> = entry.iter().cloned().collect();
         entry.insert(peer.clone());
-        peer_rooms.insert(peer, room);
+        peer_rooms.insert(peer.clone(), room.clone());
+
+        // Assign role: first peer in room becomes moderator, others are participants
+        let mut roles = self.peer_roles.write().await;
+        let room_roles = roles.entry(room).or_default();
+        if is_new_room || room_roles.is_empty() {
+            room_roles.insert(peer, PeerRole::Moderator);
+        } else {
+            room_roles.insert(peer, PeerRole::Participant);
+        }
+
         existing
     }
 
@@ -52,6 +72,12 @@ impl RoomManager {
         let room = peer_rooms.remove(peer)?;
         if let Some(peers) = rooms.get_mut(&room) {
             peers.remove(peer);
+            {
+                let mut roles = self.peer_roles.write().await;
+                if let Some(room_roles) = roles.get_mut(&room) {
+                    room_roles.remove(peer);
+                }
+            }
             if peers.is_empty() {
                 rooms.remove(&room);
                 let mut history = self.history.write().await;
@@ -66,6 +92,8 @@ impl RoomManager {
                 waiting.remove(&room);
                 let mut metadata = self.metadata.write().await;
                 metadata.remove(&room);
+                let mut roles = self.peer_roles.write().await;
+                roles.remove(&room);
             }
         }
         Some(room)
@@ -208,5 +236,21 @@ impl RoomManager {
     pub async fn clear_metadata(&self, room: &RoomId) {
         let mut metadata = self.metadata.write().await;
         metadata.remove(room);
+    }
+
+    pub async fn get_peer_role(&self, room: &RoomId, peer: &PeerId) -> Option<PeerRole> {
+        let roles = self.peer_roles.read().await;
+        roles.get(room).and_then(|r| r.get(peer).copied())
+    }
+
+    pub async fn set_peer_role(&self, room: &RoomId, peer: &PeerId, role: PeerRole) {
+        let mut roles = self.peer_roles.write().await;
+        if let Some(room_roles) = roles.get_mut(room) {
+            room_roles.insert(peer.clone(), role);
+        }
+    }
+
+    pub async fn is_moderator(&self, room: &RoomId, peer: &PeerId) -> bool {
+        self.get_peer_role(room, peer).await == Some(PeerRole::Moderator)
     }
 }

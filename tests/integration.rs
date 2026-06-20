@@ -2204,3 +2204,58 @@ async fn test_room_metadata_crud_and_cleanup() {
     let body: serde_json::Value = resp.json().await.unwrap();
     assert!(body["metadata"].is_null());
 }
+
+// ============================================================================
+// Moderator Permission Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_first_peer_is_moderator_and_restricted_actions_are_enforced() {
+    let (_handle, ws_port, _http_port) = start_test_server().await;
+
+    let mut peer_a = ws_connect(ws_port).await;
+    peer_a.send(Message::Text(r#"{"type":"join","room":"mod-room"}"#.into())).await.unwrap();
+    let joined_a = recv_msg(&mut peer_a).await;
+    assert_eq!(joined_a["type"], "joined");
+    assert_eq!(joined_a["role"], "moderator");
+    let peer_a_id = joined_a["peer_id"].as_str().unwrap().to_string();
+
+    let mut peer_b = ws_connect(ws_port).await;
+    peer_b.send(Message::Text(r#"{"type":"join","room":"mod-room"}"#.into())).await.unwrap();
+    let joined_b = recv_msg(&mut peer_b).await;
+    assert_eq!(joined_b["type"], "joined");
+    assert_eq!(joined_b["role"], "participant");
+    let peer_b_id = joined_b["peer_id"].as_str().unwrap().to_string();
+
+    // peer_a should receive peer-joined for peer_b
+    let peer_joined = recv_msg(&mut peer_a).await;
+    assert_eq!(peer_joined["type"], "peer-joined");
+    assert_eq!(peer_joined["role"], "participant");
+
+    // peer_b (participant) should NOT be able to kick
+    peer_b.send(Message::Text(format!(r#"{{"type":"kick","peer_id":"{}"}}"#, peer_a_id).into())).await.unwrap();
+    let err = recv_msg(&mut peer_b).await;
+    assert_eq!(err["type"], "error");
+    assert!(err["message"].as_str().unwrap().contains("moderator only"));
+
+    // peer_b (participant) should NOT be able to lock
+    peer_b.send(Message::Text(r#"{"type":"lock"}"#.into())).await.unwrap();
+    let err = recv_msg(&mut peer_b).await;
+    assert_eq!(err["type"], "error");
+    assert!(err["message"].as_str().unwrap().contains("moderator only"));
+
+    // peer_b (participant) should NOT be able to enable lobby
+    peer_b.send(Message::Text(r#"{"type":"lobby","enabled":true}"#.into())).await.unwrap();
+    let err = recv_msg(&mut peer_b).await;
+    assert_eq!(err["type"], "error");
+    assert!(err["message"].as_str().unwrap().contains("moderator only"));
+
+    // peer_a (moderator) CAN kick peer_b
+    peer_a.send(Message::Text(format!(r#"{{"type":"kick","peer_id":"{}"}}"#, peer_b_id).into())).await.unwrap();
+    let kicked = recv_msg(&mut peer_b).await;
+    assert_eq!(kicked["type"], "kick");
+
+    // peer_a should receive kicked event
+    let kicked_event = recv_msg(&mut peer_a).await;
+    assert_eq!(kicked_event["type"], "kicked");
+}

@@ -46,6 +46,7 @@
 - [x] Audit / optimization pass (deduplicate signaling logic, fix clippy warnings, remove dead code)
 - [x] Plugin / middleware architecture for extensibility
 - [x] Room metadata HTTP API (set/get room title, description, settings via admin endpoints)
+- [x] Per-peer permissions / roles within rooms (moderator vs participant, can-kick, can-lock, etc.)
 
 ## In Progress
 
@@ -59,6 +60,5 @@
 - [ ] End-to-end encryption (E2EE) with DTLS-SRTP key management
 - [ ] Load balancing and region-based cascading
 - [ ] SDKs for Web, iOS, Android, React Native, Unity, Flutter
-- [ ] Per-peer permissions / roles within rooms (moderator vs participant, can-kick, can-lock, etc.)
 - [ ] TURN server configuration and integration in /config endpoint
 - [ ] Server-to-server direct cascading (WebSocket/HTTP forwarding between instances without Redis)
