@@ -3,6 +3,7 @@ use crate::cluster::ClusterPublisher;
 use crate::error::{Result, SignalingError};
 use crate::message::{ClientMessage, ServerMessage, PROTOCOL_VERSION};
 use crate::metrics::Metrics;
+use crate::plugin::PluginRegistry;
 use crate::rate_limiter::RateLimiter;
 use crate::room::{PeerId, RoomId, RoomManager};
 use crate::webhook::WebhookClient;
@@ -42,6 +43,7 @@ pub struct SignalingServer {
     subscriptions: Arc<tokio::sync::RwLock<std::collections::HashMap<PeerId, std::collections::HashSet<PeerId>>>>,
     cluster_publisher: tokio::sync::RwLock<Option<ClusterPublisher>>,
     webhook: tokio::sync::RwLock<Option<WebhookClient>>,
+    plugin_registry: std::sync::RwLock<Arc<PluginRegistry>>,
 }
 
 impl Default for SignalingServer {
@@ -65,7 +67,13 @@ impl SignalingServer {
             subscriptions: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             cluster_publisher: tokio::sync::RwLock::new(None),
             webhook: tokio::sync::RwLock::new(None),
+            plugin_registry: std::sync::RwLock::new(Arc::new(PluginRegistry::new())),
         }
+    }
+
+    pub fn set_plugin_registry(&self, registry: Arc<PluginRegistry>) {
+        let mut guard = self.plugin_registry.write().unwrap();
+        *guard = registry;
     }
 
     pub async fn set_webhook(&self, webhook: WebhookClient) {
@@ -96,6 +104,10 @@ impl SignalingServer {
 
     pub fn auth(&self) -> Arc<RoomAuth> {
         self.auth.clone()
+    }
+
+    fn plugins(&self) -> Arc<PluginRegistry> {
+        self.plugin_registry.read().unwrap().clone()
     }
 
     async fn peer_room(&self, peer_id: &PeerId) -> Result<Option<RoomId>> {
@@ -152,6 +164,7 @@ impl SignalingServer {
                 },
             );
         }
+        self.plugins().on_connect(&peer_id).await;
 
         let grace = self.session_grace_period_secs.load(std::sync::atomic::Ordering::Relaxed);
         if grace > 0 {
@@ -175,6 +188,7 @@ impl SignalingServer {
         }
         self.rate_limiter.remove_peer(&peer_id).await;
         self.metrics.peer_disconnected();
+        self.plugins().on_disconnect(&peer_id).await;
         info!("Peer disconnected: {}", peer_id);
     }
 
@@ -291,6 +305,7 @@ impl SignalingServer {
             });
         }
         let msg: ClientMessage = serde_json::from_value(value)?;
+        self.plugins().on_client_message(peer_id, &msg).await?;
 
         match msg {
             ClientMessage::Join { room, password, token } => {
@@ -396,6 +411,8 @@ impl SignalingServer {
                 if !history.is_empty() {
                     let _ = tx.send(ServerMessage::History { messages: history });
                 }
+
+                self.plugins().on_peer_join(&room, peer_id).await;
             }
             ClientMessage::Leave => {
                 if let Some(room) = self.room_manager.leave(peer_id).await {
@@ -415,6 +432,7 @@ impl SignalingServer {
                                 });
                         }
                     }
+                    self.plugins().on_peer_leave(&room, peer_id).await;
                 } else if let Some(room) = self.room_manager.leave_waiting(peer_id).await {
                     // Peer was waiting in a lobby; notify room members
                     let room_peers = self.room_manager.peers_in_room(&room).await;
@@ -427,6 +445,7 @@ impl SignalingServer {
                                 });
                         }
                     }
+                    self.plugins().on_peer_leave(&room, peer_id).await;
                 }
             }
             ClientMessage::Offer { sdp, target } => {
@@ -498,6 +517,7 @@ impl SignalingServer {
                             });
                         }
                     }
+                    self.plugins().on_peer_leave(&room_id, peer_id).await;
 
                     // Join breakout room
                     let existing = self.room_manager.join(peer_id.clone(), breakout_room.clone()).await;
@@ -516,9 +536,10 @@ impl SignalingServer {
                     }
                     let _ = tx.send(ServerMessage::Joined {
                         peer_id: peer_id.clone(),
-                        room: breakout_room,
+                        room: breakout_room.clone(),
                         peers: existing,
                     });
+                    self.plugins().on_peer_join(&breakout_room, peer_id).await;
                 }
             }
             ClientMessage::Return => {
@@ -541,6 +562,7 @@ impl SignalingServer {
                                 });
                             }
                         }
+                        self.plugins().on_peer_leave(&room_id, peer_id).await;
 
                         // Join parent room
                         let existing = self.room_manager.join(peer_id.clone(), parent.clone()).await;
@@ -559,9 +581,10 @@ impl SignalingServer {
                         }
                         let _ = tx.send(ServerMessage::Joined {
                             peer_id: peer_id.clone(),
-                            room: parent,
+                            room: parent.clone(),
                             peers: existing,
                         });
+                        self.plugins().on_peer_join(&parent, peer_id).await;
                     } else {
                         let _ = tx.send(ServerMessage::Error {
                             message: "not in a breakout room".to_string(),
@@ -689,6 +712,7 @@ impl SignalingServer {
                             });
                         }
                     }
+                    self.plugins().on_peer_leave(&room_id, &target).await;
                     {
                         let mut subs = self.subscriptions.write().await;
                         subs.remove(&target);
@@ -762,6 +786,8 @@ impl SignalingServer {
                     {
                         let _ = handle.tx.send(ServerMessage::History { messages: history });
                     }
+
+                    self.plugins().on_peer_join(&room_id, &target).await;
                 }
             }
             ClientMessage::Deny { peer_id: target } => {
@@ -981,6 +1007,7 @@ impl SignalingServer {
                     wh.room_destroyed(&room_id).await;
                 }
             }
+            self.plugins().on_peer_leave(&room_id, peer_id).await;
             let peers = self.peers.read().await;
             for other in room_peers {
                 if let Some(handle) = peers.get(&other) {
@@ -1051,6 +1078,7 @@ impl Clone for SignalingServer {
             subscriptions: self.subscriptions.clone(),
             cluster_publisher: tokio::sync::RwLock::new(None),
             webhook: tokio::sync::RwLock::new(None),
+            plugin_registry: std::sync::RwLock::new(self.plugin_registry.read().unwrap().clone()),
         }
     }
 }

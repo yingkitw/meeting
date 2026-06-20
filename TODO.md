@@ -44,6 +44,7 @@
 - [x] Waiting room / lobby with admit/deny flow
 - [x] Raised hand / reaction signaling (emoji reactions, hand raised)
 - [x] Audit / optimization pass (deduplicate signaling logic, fix clippy warnings, remove dead code)
+- [x] Plugin / middleware architecture for extensibility
 
 ## In Progress
 
@@ -56,5 +57,4 @@
 - [ ] WHIP / WHEP support (HTTP-based WebRTC ingestion)
 - [ ] End-to-end encryption (E2EE) with DTLS-SRTP key management
 - [ ] Load balancing and region-based cascading
-- [ ] Plugin / middleware architecture for extensibility
 - [ ] SDKs for Web, iOS, Android, React Native, Unity, Flutter

@@ -1844,3 +1844,232 @@ async fn test_raise_hand_respects_subscriptions() {
     let result = timeout(Duration::from_millis(100), peer_b.next()).await;
     assert!(result.is_err(), "peer_b should not receive raise-hand after unsubscribing");
 }
+
+// ============================================================================
+// Plugin / Middleware Tests
+// ============================================================================
+
+use meeting::plugin::{Plugin, PluginRegistry};
+use meeting::room::{PeerId, RoomId};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+#[derive(Default)]
+struct TestPlugin {
+    connect_events: Mutex<Vec<PeerId>>,
+    disconnect_events: Mutex<Vec<PeerId>>,
+    join_events: Mutex<Vec<(RoomId, PeerId)>>,
+    leave_events: Mutex<Vec<(RoomId, PeerId)>>,
+    message_events: Mutex<Vec<(PeerId, String)>>,
+}
+
+#[async_trait::async_trait]
+impl Plugin for TestPlugin {
+    fn name(&self) -> &'static str {
+        "test"
+    }
+
+    async fn on_connect(&self, peer_id: &PeerId) {
+        self.connect_events.lock().await.push(peer_id.clone());
+    }
+
+    async fn on_disconnect(&self, peer_id: &PeerId) {
+        self.disconnect_events.lock().await.push(peer_id.clone());
+    }
+
+    async fn on_peer_join(&self, room: &RoomId, peer_id: &PeerId) {
+        self.join_events.lock().await.push((room.clone(), peer_id.clone()));
+    }
+
+    async fn on_peer_leave(&self, room: &RoomId, peer_id: &PeerId) {
+        self.leave_events.lock().await.push((room.clone(), peer_id.clone()));
+    }
+
+    async fn on_client_message(&self, peer_id: &PeerId, msg: &meeting::message::ClientMessage) -> meeting::error::Result<()> {
+        let kind = match msg {
+            meeting::message::ClientMessage::Broadcast { .. } => "broadcast",
+            meeting::message::ClientMessage::Join { .. } => "join",
+            meeting::message::ClientMessage::Leave => "leave",
+            _ => "other",
+        };
+        self.message_events.lock().await.push((peer_id.clone(), kind.to_string()));
+        Ok(())
+    }
+}
+
+struct RejectPlugin;
+
+#[async_trait::async_trait]
+impl Plugin for RejectPlugin {
+    fn name(&self) -> &'static str {
+        "reject"
+    }
+
+    async fn on_client_message(&self, _peer_id: &PeerId, msg: &meeting::message::ClientMessage) -> meeting::error::Result<()> {
+        if matches!(msg, meeting::message::ClientMessage::Broadcast { .. }) {
+            return Err(meeting::error::SignalingError::SendError);
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_plugin_hooks_fire_on_connect_join_leave_disconnect() {
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+    let mut registry = PluginRegistry::new();
+    let plugin = Arc::new(TestPlugin::default());
+    registry.add(plugin.clone());
+
+    let server = std::sync::Arc::new(meeting::signaling::SignalingServer::new());
+    server.set_plugin_registry(Arc::new(registry));
+
+    let s = server.clone();
+    let _handle = tokio::spawn(async move {
+        let ws_task = tokio::spawn(async move {
+            loop {
+                match timeout(Duration::from_millis(500), ws_listener.accept()).await {
+                    Ok(Ok((stream, _))) => {
+                        let s = s.clone();
+                        tokio::spawn(async move {
+                            s.handle_connection(stream).await;
+                        });
+                    }
+                    _ => continue,
+                }
+            }
+        });
+        let http_task = tokio::spawn(async move {
+            loop {
+                match timeout(Duration::from_millis(500), http_listener.accept()).await {
+                    Ok(Ok((mut stream, _))) => {
+                        let mut buf = [0u8; 1024];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req.lines().next().unwrap_or("");
+                        let response: String = if path.starts_with("GET /health") {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+                        };
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    }
+                    _ => continue,
+                }
+            }
+        });
+        let _ = tokio::try_join!(ws_task, http_task);
+    });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut peer = ws_connect(ws_port).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Connect hook fired
+    let connects = plugin.connect_events.lock().await;
+    assert_eq!(connects.len(), 1);
+    let peer_id = connects[0].clone();
+    drop(connects);
+
+    // Join should trigger on_peer_join
+    peer.send(Message::Text(r#"{"type":"join","room":"plugin-room"}"#.into())).await.unwrap();
+    let joined = recv_msg(&mut peer).await;
+    assert_eq!(joined["type"], "joined");
+
+    let joins = plugin.join_events.lock().await;
+    assert_eq!(joins.len(), 1);
+    assert_eq!(joins[0].0, "plugin-room");
+    assert_eq!(joins[0].1, peer_id);
+    drop(joins);
+
+    // Leave should trigger on_peer_leave
+    peer.send(Message::Text(r#"{"type":"leave"}"#.into())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let leaves = plugin.leave_events.lock().await;
+    assert_eq!(leaves.len(), 1);
+    assert_eq!(leaves[0].0, "plugin-room");
+    assert_eq!(leaves[0].1, peer_id);
+    drop(leaves);
+
+    // Disconnect hook fired when connection closes
+    drop(peer);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let disconnects = plugin.disconnect_events.lock().await;
+    assert_eq!(disconnects.len(), 1);
+    assert_eq!(disconnects[0], peer_id);
+}
+
+#[tokio::test]
+async fn test_plugin_can_short_circuit_client_message() {
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+    let mut registry = PluginRegistry::new();
+    registry.add(Arc::new(RejectPlugin));
+
+    let server = std::sync::Arc::new(meeting::signaling::SignalingServer::new());
+    server.set_plugin_registry(Arc::new(registry));
+
+    let s = server.clone();
+    let _handle = tokio::spawn(async move {
+        let ws_task = tokio::spawn(async move {
+            loop {
+                match timeout(Duration::from_millis(500), ws_listener.accept()).await {
+                    Ok(Ok((stream, _))) => {
+                        let s = s.clone();
+                        tokio::spawn(async move {
+                            s.handle_connection(stream).await;
+                        });
+                    }
+                    _ => continue,
+                }
+            }
+        });
+        let http_task = tokio::spawn(async move {
+            loop {
+                match timeout(Duration::from_millis(500), http_listener.accept()).await {
+                    Ok(Ok((mut stream, _))) => {
+                        let mut buf = [0u8; 1024];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req.lines().next().unwrap_or("");
+                        let response: String = if path.starts_with("GET /health") {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+                        };
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    }
+                    _ => continue,
+                }
+            }
+        });
+        let _ = tokio::try_join!(ws_task, http_task);
+    });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut peer_a = ws_connect(ws_port).await;
+    let mut peer_b = ws_connect(ws_port).await;
+
+    peer_a.send(Message::Text(r#"{"type":"join","room":"reject-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_a).await;
+    peer_b.send(Message::Text(r#"{"type":"join","room":"reject-room"}"#.into())).await.unwrap();
+    let _ = recv_msg(&mut peer_b).await;
+    let _ = recv_msg(&mut peer_a).await; // peer-joined from peer_b
+
+    // Broadcast should be rejected by plugin
+    peer_a.send(Message::Text(r#"{"type":"broadcast","message":"hello"}"#.into())).await.unwrap();
+    let err = recv_msg(&mut peer_a).await;
+    assert_eq!(err["type"], "error");
+
+    // peer_b should NOT receive the broadcast
+    let result = timeout(Duration::from_millis(100), peer_b.next()).await;
+    assert!(result.is_err(), "broadcast should have been rejected by plugin");
+}

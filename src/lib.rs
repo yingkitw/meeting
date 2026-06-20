@@ -3,6 +3,7 @@ pub mod cluster;
 pub mod error;
 pub mod message;
 pub mod metrics;
+pub mod plugin;
 pub mod rate_limiter;
 pub mod room;
 pub mod signaling;

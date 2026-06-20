@@ -26,6 +26,7 @@
 - `tls` — TLS certificate loading for WSS support.
 - `cluster` — Redis pub/sub publisher and subscriber for multi-instance clustering.
 - `webhook` — HTTP client for sending peer/room lifecycle events.
+- `plugin` — Middleware architecture for extensibility. A `Plugin` trait exposes hooks for `on_connect`, `on_disconnect`, `on_client_message`, `on_peer_join`, and `on_peer_leave`. A `PluginRegistry` invokes plugins sequentially. Plugins can short-circuit message processing by returning an error from `on_client_message`. Built-in `LoggingPlugin` included.
 - `session restore` — Delayed peer cleanup with grace-period reconnection. When `--session-grace-period` is enabled, disconnected peers are kept in their room for a configurable duration. Reconnecting with a valid `session_token` swaps the WebSocket handle seamlessly.
 - `breakout rooms` — Sub-rooms within a main room. `RoomManager` tracks parent relationships so peers can move into breakout rooms (`breakout {name}`) and return to the parent (`return`).
 - `e2ee key exchange` — Peers can broadcast encryption keys (`e2ee-key {key}`) to all room participants. Keys are buffered in room history so late joiners receive them, and published to the cluster if configured.
@@ -48,27 +49,33 @@
 ## Data Flow
 1. Client opens WebSocket.
 2. Server assigns a `PeerId` and stores the outgoing channel in `PeerRegistry`.
-3. Client sends `join` (optionally with `password` or `token`).
-4. `Auth` validates credentials. `RoomManager` adds the peer to the room and broadcasts `peer-joined`.
-5. Webhook fires `room_created` (if new) and `peer_joined`.
-6. Client sends `offer`/`answer`/`ice`/`data-channel`/`e2ee-key`.
-7. Server resolves the target peer from `RoomManager`, forwards via the stored channel, and publishes to Redis cluster if configured. `e2ee-key` is broadcast to subscribed room peers and buffered in history.
-8. Client sends `speaking {active}` to report voice activity; the server relays it to subscribed room peers for UI indicators.
-9. Client sends `screen-share {active}` to report screen sharing state; the server relays it to subscribed room peers for layout changes.
-10. Client sends `layers {target, layers}` to request specific simulcast layers from a publisher; the server forwards it to the target peer.
-11. Client sends `bandwidth {target, bitrate}` to report bandwidth constraints; the server forwards it to the target peer for adaptive bitrate decisions.
-12. Client sends `presence {display_name, role, avatar}` to broadcast participant metadata; the server relays it to subscribed room peers.
-13. Client sends `lock`/`unlock` to control whether new peers may join the current room. Existing room members receive `locked`/`unlocked` events.
-14. Client sends `kick {peer_id}` to remove a peer from the current room. The kicked peer receives a `kick` message and their connection is closed. Remaining room members receive a `kicked` event.
-15. Client sends `lobby {enabled}` to toggle lobby mode for the current room. When enabled, new joiners are queued as waiting peers. Room members receive `waiting` notifications and can `admit` or `deny` them.
-16. Client sends `raise-hand {active}` to report hand raise/lower status; the server relays it to subscribed room peers for "who wants to speak" UI indicators.
-17. Client sends `reaction {emoji}` to send an emoji reaction; the server relays it to subscribed room peers for real-time reactions.
-18. Client sends `subscribe`/`unsubscribe` to control which peers' broadcast, e2ee-key, speaking, screen-share, presence, raise-hand, and reaction messages they receive.
-19. Client sends `breakout {name}` to create a sub-room; `RoomManager` records the parent relationship and moves the peer.
-20. Client sends `return` to move back to the parent room.
-21. Client disconnects or sends `leave`.
-22. If `--session-grace-period` is enabled and the peer was in a room, a delayed cleanup task is spawned. If the peer reconnects with a valid token within the grace period, the new WebSocket handle replaces the old one and `peer-reconnected` is broadcast instead of `peer-left`.
-23. Otherwise, server removes the peer from the room, broadcasts `peer-left`, and fires webhook `peer_left` / `room_destroyed`. Lock state and lobby state are cleared if the room becomes empty.
+3. Plugin `on_connect` hook fires for all registered plugins.
+4. Client sends `join` (optionally with `password` or `token`).
+5. Plugin `on_client_message` hook fires. If any plugin returns an error, the message is rejected and an error is sent back to the client.
+6. `Auth` validates credentials. `RoomManager` adds the peer to the room and broadcasts `peer-joined`.
+7. Plugin `on_peer_join` hook fires for the room.
+8. Webhook fires `room_created` (if new) and `peer_joined`.
+9. Client sends `offer`/`answer`/`ice`/`data-channel`/`e2ee-key`.
+10. Plugin `on_client_message` hook fires for each message.
+11. Server resolves the target peer from `RoomManager`, forwards via the stored channel, and publishes to Redis cluster if configured. `e2ee-key` is broadcast to subscribed room peers and buffered in history.
+12. Client sends `speaking {active}` to report voice activity; the server relays it to subscribed room peers for UI indicators.
+13. Client sends `screen-share {active}` to report screen sharing state; the server relays it to subscribed room peers for layout changes.
+14. Client sends `layers {target, layers}` to request specific simulcast layers from a publisher; the server forwards it to the target peer.
+15. Client sends `bandwidth {target, bitrate}` to report bandwidth constraints; the server forwards it to the target peer for adaptive bitrate decisions.
+16. Client sends `presence {display_name, role, avatar}` to broadcast participant metadata; the server relays it to subscribed room peers.
+17. Client sends `lock`/`unlock` to control whether new peers may join the current room. Existing room members receive `locked`/`unlocked` events.
+18. Client sends `kick {peer_id}` to remove a peer from the current room. The kicked peer receives a `kick` message and their connection is closed. Remaining room members receive a `kicked` event. Plugin `on_peer_leave` fires for the kicked peer.
+19. Client sends `lobby {enabled}` to toggle lobby mode for the current room. When enabled, new joiners are queued as waiting peers. Room members receive `waiting` notifications and can `admit` or `deny` them.
+20. Client sends `raise-hand {active}` to report hand raise/lower status; the server relays it to subscribed room peers for "who wants to speak" UI indicators.
+21. Client sends `reaction {emoji}` to send an emoji reaction; the server relays it to subscribed room peers for real-time reactions.
+22. Client sends `subscribe`/`unsubscribe` to control which peers' broadcast, e2ee-key, speaking, screen-share, presence, raise-hand, and reaction messages they receive.
+23. Client sends `breakout {name}` to create a sub-room; `RoomManager` records the parent relationship and moves the peer. Plugin `on_peer_leave` fires for the old room and `on_peer_join` for the breakout room.
+24. Client sends `return` to move back to the parent room. Plugin `on_peer_leave` fires for the breakout room and `on_peer_join` for the parent room.
+25. Client disconnects or sends `leave`.
+26. Plugin `on_peer_leave` fires when a peer leaves a room (explicit `leave`, `kick`, `breakout`, `return`, or disconnect cleanup).
+27. If `--session-grace-period` is enabled and the peer was in a room, a delayed cleanup task is spawned. If the peer reconnects with a valid token within the grace period, the new WebSocket handle replaces the old one and `peer-reconnected` is broadcast instead of `peer-left`.
+28. Otherwise, server removes the peer from the room, broadcasts `peer-left`, and fires webhook `peer_left` / `room_destroyed`. Lock state and lobby state are cleared if the room becomes empty.
+29. Plugin `on_disconnect` hook fires when the WebSocket connection closes.
 
 ## Key Design Decisions
 - **No media processing**: This is a pure signaling server. Media never touches the server.
