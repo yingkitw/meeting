@@ -6,6 +6,20 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use futures_util::{SinkExt, StreamExt};
 
+fn http_json_response(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(), body
+    )
+}
+
+fn http_text_response(content_type: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n{}",
+        content_type, body.len(), body
+    )
+}
+
 async fn start_test_server() -> (tokio::task::JoinHandle<()>, u16, u16) {
     let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws_port = ws_listener.local_addr().unwrap().port();
@@ -14,13 +28,15 @@ async fn start_test_server() -> (tokio::task::JoinHandle<()>, u16, u16) {
     let http_port = http_listener.local_addr().unwrap().port();
 
     let server = std::sync::Arc::new(meeting::signaling::SignalingServer::new());
+    let server_ws = server.clone();
+    let server_http = server.clone();
 
     let handle = tokio::spawn(async move {
         let ws_task = tokio::spawn(async move {
             loop {
                 match timeout(Duration::from_millis(500), ws_listener.accept()).await {
                     Ok(Ok((stream, _))) => {
-                        let s = server.clone();
+                        let s = server_ws.clone();
                         tokio::spawn(async move {
                             s.handle_connection(stream).await;
                         });
@@ -31,26 +47,79 @@ async fn start_test_server() -> (tokio::task::JoinHandle<()>, u16, u16) {
         });
 
         let http_task = tokio::spawn(async move {
-            loop {
-                match timeout(Duration::from_millis(500), http_listener.accept()).await {
-                    Ok(Ok((mut stream, _))) => {
-                        let mut buf = [0u8; 1024];
-                        let n = stream.read(&mut buf).await.unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]);
-                        let path = req.lines().next().unwrap_or("");
-                        let response: String = if path.starts_with("GET /health") {
-                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
-                        } else if path.starts_with("GET /metrics") {
-                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_string()
-                        } else if path.starts_with("GET /config") {
-                            r#"HTTP/1.1 200 OK\r\nContent-Length: 58\r\n\r\n{\"ice_servers\":[{\"urls\":\"stun:stun.l.google.com:19302\"}]}"#.to_string()
-                        } else {
-                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
-                        };
-                        let _ = stream.write_all(response.as_bytes()).await;
+            while let Ok((mut stream, _)) = http_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let request_line = req.lines().next().unwrap_or("");
+                let path = request_line.split_whitespace().nth(1).unwrap_or("");
+                let response: String = if request_line.starts_with("GET /health") {
+                    http_json_response(r#"{"status":"ok"}"#)
+                } else if request_line.starts_with("GET /metrics") {
+                    let body = serde_json::to_string(&server_http.metrics().snapshot()).unwrap_or_default();
+                    http_json_response(&body)
+                } else if request_line.starts_with("GET /config") {
+                    let body = serde_json::json!({
+                        "ice_servers": [
+                            { "urls": "stun:stun.l.google.com:19302" }
+                        ]
+                    });
+                    http_json_response(&body.to_string())
+                } else if request_line.starts_with("GET /metrics/prometheus") {
+                    http_text_response("text/plain; charset=utf-8", &server_http.metrics().to_prometheus())
+                } else if request_line.starts_with("GET /admin/rooms/") && !path.contains("/metadata") {
+                    let parts: Vec<&str> = path.split('/').collect();
+                    let room_id = parts.get(3).copied().unwrap_or("");
+                    if !room_id.is_empty() {
+                        let body = serde_json::json!({
+                            "room": room_id,
+                            "peers": server_http.room_peers(&room_id.to_string()).await,
+                            "size": server_http.room_size(&room_id.to_string()).await,
+                            "locked": server_http.is_room_locked(&room_id.to_string()).await,
+                            "lobby": server_http.room_lobby_enabled(&room_id.to_string()).await,
+                            "waiting": server_http.waiting_peers(&room_id.to_string()).await,
+                            "metadata": server_http.get_room_metadata(&room_id.to_string()).await,
+                        });
+                        http_json_response(&body.to_string())
+                    } else {
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_string()
                     }
-                    _ => continue,
-                }
+                } else if request_line.starts_with("GET /admin/rooms") {
+                    let body = serde_json::to_string(&server_http.all_rooms().await).unwrap_or_else(|_| "[]".to_string());
+                    http_json_response(&body)
+                } else if request_line.starts_with("POST /admin/kick/") {
+                    let parts: Vec<&str> = path.split('/').collect();
+                    let peer_id = parts.get(3).copied().unwrap_or("");
+                    if !peer_id.is_empty() {
+                        server_http.kick_peer(&peer_id.to_string()).await;
+                        http_text_response("text/plain", "ok")
+                    } else {
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_string()
+                    }
+                } else if request_line.starts_with("POST /admin/rooms/") && path.contains("/metadata") {
+                    let parts: Vec<&str> = path.split('/').collect();
+                    let room_id = parts.get(3).copied().unwrap_or("");
+                    if !room_id.is_empty() {
+                        let body_start = req.find("\r\n\r\n").unwrap_or(0);
+                        let body = if body_start > 0 { &req[body_start + 4..] } else { "" };
+                        server_http.set_room_metadata(&room_id.to_string(), body.to_string()).await;
+                        http_text_response("text/plain", "ok")
+                    } else {
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_string()
+                    }
+                } else if request_line.starts_with("DELETE /admin/rooms/") && path.contains("/metadata") {
+                    let parts: Vec<&str> = path.split('/').collect();
+                    let room_id = parts.get(3).copied().unwrap_or("");
+                    if !room_id.is_empty() {
+                        server_http.clear_room_metadata(&room_id.to_string()).await;
+                        http_text_response("text/plain", "ok")
+                    } else {
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_string()
+                    }
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
             }
         });
 
@@ -2072,4 +2141,66 @@ async fn test_plugin_can_short_circuit_client_message() {
     // peer_b should NOT receive the broadcast
     let result = timeout(Duration::from_millis(100), peer_b.next()).await;
     assert!(result.is_err(), "broadcast should have been rejected by plugin");
+}
+
+// ============================================================================
+// Room Metadata Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_room_metadata_crud_and_cleanup() {
+    let (_handle, ws_port, http_port) = start_test_server().await;
+
+    // Create a room by joining via WebSocket
+    let mut peer = ws_connect(ws_port).await;
+    peer.send(Message::Text(r#"{"type":"join","room":"meta-room"}"#.into())).await.unwrap();
+    let joined = recv_msg(&mut peer).await;
+    assert_eq!(joined["type"], "joined");
+
+    // GET room details — metadata should be null initially
+    let client = reqwest::Client::new();
+    let resp = client.get(format!("http://127.0.0.1:{}/admin/rooms/meta-room", http_port))
+        .send().await.unwrap();
+    assert!(resp.status().is_success());
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["room"], "meta-room");
+    assert!(body["metadata"].is_null());
+
+    // POST metadata
+    let resp = client.post(format!("http://127.0.0.1:{}/admin/rooms/meta-room/metadata", http_port))
+        .body(r#"{"title":"Team Standup","description":"Daily meeting"}"#)
+        .send().await.unwrap();
+    assert!(resp.status().is_success());
+
+    // GET again — metadata should be present
+    let resp = client.get(format!("http://127.0.0.1:{}/admin/rooms/meta-room", http_port))
+        .send().await.unwrap();
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["metadata"], r#"{"title":"Team Standup","description":"Daily meeting"}"#);
+
+    // DELETE metadata
+    let resp = client.delete(format!("http://127.0.0.1:{}/admin/rooms/meta-room/metadata", http_port))
+        .send().await.unwrap();
+    assert!(resp.status().is_success());
+
+    // GET again — metadata should be gone
+    let resp = client.get(format!("http://127.0.0.1:{}/admin/rooms/meta-room", http_port))
+        .send().await.unwrap();
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(body["metadata"].is_null());
+
+    // Leave room and destroy it
+    peer.send(Message::Text(r#"{"type":"leave"}"#.into())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Re-create room, metadata should not persist (rooms destroyed when empty)
+    let mut peer2 = ws_connect(ws_port).await;
+    peer2.send(Message::Text(r#"{"type":"join","room":"meta-room"}"#.into())).await.unwrap();
+    let joined2 = recv_msg(&mut peer2).await;
+    assert_eq!(joined2["type"], "joined");
+
+    let resp = client.get(format!("http://127.0.0.1:{}/admin/rooms/meta-room", http_port))
+        .send().await.unwrap();
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(body["metadata"].is_null());
 }

@@ -127,6 +127,9 @@ All server messages include a `version: number` field (current: `1`).
 | `GET`  | `/metrics/prometheus`    | Prometheus text format                | Runtime counters (Prometheus)  |
 | `GET`  | `/config`                | `{"ice_servers":[...]}`              | TURN/STUN server list          |
 | `GET`  | `/admin/rooms`           | `[["room-id",["peer-id",...]],...]` | List all rooms with peers      |
+| `GET`  | `/admin/rooms/{room}`    | `{"room":"...","peers":[...],"size":N,"locked":bool,"lobby":bool,"waiting":[...],"metadata":...}` | Room details including metadata |
+| `POST` | `/admin/rooms/{room}/metadata` | `ok`                            | Set room metadata (arbitrary JSON string) |
+| `DELETE` | `/admin/rooms/{room}/metadata` | `ok`                          | Clear room metadata            |
 | `POST` | `/admin/kick/{peer-id}`  | `ok`                                  | Disconnect a peer              |
 
 ## API Versioning

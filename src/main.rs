@@ -222,6 +222,23 @@ async fn main() -> std::io::Result<()> {
                 http_json_response(&body.to_string())
             } else if path.starts_with("GET /metrics/prometheus") {
                 http_text_response("text/plain; charset=utf-8", &metrics.to_prometheus())
+            } else if path.starts_with("GET /admin/rooms/") && !path.contains("/metadata") {
+                let parts: Vec<&str> = path.split('/').collect();
+                let room_id = parts.get(3).copied().unwrap_or("");
+                if !room_id.is_empty() {
+                    let body = serde_json::json!({
+                        "room": room_id,
+                        "peers": server_http.room_peers(&room_id.to_string()).await,
+                        "size": server_http.room_size(&room_id.to_string()).await,
+                        "locked": server_http.is_room_locked(&room_id.to_string()).await,
+                        "lobby": server_http.room_lobby_enabled(&room_id.to_string()).await,
+                        "waiting": server_http.waiting_peers(&room_id.to_string()).await,
+                        "metadata": server_http.get_room_metadata(&room_id.to_string()).await,
+                    });
+                    http_json_response(&body.to_string())
+                } else {
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_string()
+                }
             } else if path.starts_with("GET /admin/rooms") {
                 let body = serde_json::to_string(&server_http.all_rooms().await).unwrap_or_else(|_| "[]".to_string());
                 http_json_response(&body)
@@ -230,6 +247,26 @@ async fn main() -> std::io::Result<()> {
                 let peer_id = parts.get(3).copied().unwrap_or("");
                 if !peer_id.is_empty() {
                     server_http.kick_peer(&peer_id.to_string()).await;
+                    http_text_response("text/plain", "ok")
+                } else {
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_string()
+                }
+            } else if path.starts_with("POST /admin/rooms/") && path.contains("/metadata") {
+                let parts: Vec<&str> = path.split('/').collect();
+                let room_id = parts.get(3).copied().unwrap_or("");
+                if !room_id.is_empty() {
+                    let body_start = req.find("\r\n\r\n").unwrap_or(0);
+                    let body = if body_start > 0 { &req[body_start + 4..] } else { "" };
+                    server_http.set_room_metadata(&room_id.to_string(), body.to_string()).await;
+                    http_text_response("text/plain", "ok")
+                } else {
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_string()
+                }
+            } else if path.starts_with("DELETE /admin/rooms/") && path.contains("/metadata") {
+                let parts: Vec<&str> = path.split('/').collect();
+                let room_id = parts.get(3).copied().unwrap_or("");
+                if !room_id.is_empty() {
+                    server_http.clear_room_metadata(&room_id.to_string()).await;
                     http_text_response("text/plain", "ok")
                 } else {
                     "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_string()

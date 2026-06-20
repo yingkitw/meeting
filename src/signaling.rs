@@ -951,6 +951,46 @@ impl SignalingServer {
         }
     }
 
+    pub async fn lock_room(&self, room: &RoomId) {
+        self.room_manager.lock_room(room).await;
+    }
+
+    pub async fn unlock_room(&self, room: &RoomId) {
+        self.room_manager.unlock_room(room).await;
+    }
+
+    pub async fn is_room_locked(&self, room: &RoomId) -> bool {
+        self.room_manager.is_locked(room).await
+    }
+
+    pub async fn room_size(&self, room: &RoomId) -> usize {
+        self.room_manager.room_size(room).await
+    }
+
+    pub async fn room_lobby_enabled(&self, room: &RoomId) -> bool {
+        self.room_manager.is_lobby(room).await
+    }
+
+    pub async fn waiting_peers(&self, room: &RoomId) -> Vec<PeerId> {
+        self.room_manager.waiting_in_room(room).await
+    }
+
+    pub async fn room_history(&self, room: &RoomId) -> Vec<String> {
+        self.room_manager.room_history(room).await
+    }
+
+    pub async fn set_room_metadata(&self, room: &RoomId, data: String) {
+        self.room_manager.set_metadata(room, data).await;
+    }
+
+    pub async fn get_room_metadata(&self, room: &RoomId) -> Option<String> {
+        self.room_manager.get_metadata(room).await
+    }
+
+    pub async fn clear_room_metadata(&self, room: &RoomId) {
+        self.room_manager.clear_metadata(room).await;
+    }
+
     async fn delayed_cleanup_peer(&self, peer_id: &PeerId, grace_secs: usize) {
         if let Some(room_id) = self.peer_room_opt(peer_id).await {
             let token = {

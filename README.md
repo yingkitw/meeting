@@ -39,6 +39,9 @@ Connect via WebSocket and send JSON messages:
 - `GET /metrics/prometheus` - Prometheus text format metrics
 - `GET /config` - TURN/STUN server configuration
 - `GET /admin/rooms` - List all rooms with peer counts
+- `GET /admin/rooms/{room}` - Room details (peers, locked, lobby, waiting, metadata)
+- `POST /admin/rooms/{room}/metadata` - Set room metadata
+- `DELETE /admin/rooms/{room}/metadata` - Clear room metadata
 - `POST /admin/kick/{peer-id}` - Disconnect a peer
 
 ## CLI Options

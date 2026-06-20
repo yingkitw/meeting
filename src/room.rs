@@ -16,6 +16,7 @@ pub struct RoomManager {
     lobby_rooms: RwLock<HashSet<RoomId>>,
     waiting_peers: RwLock<HashMap<RoomId, HashSet<PeerId>>>,
     waiting_peer_rooms: RwLock<HashMap<PeerId, RoomId>>,
+    metadata: RwLock<HashMap<RoomId, String>>,
 }
 
 impl RoomManager {
@@ -63,6 +64,8 @@ impl RoomManager {
                 lobby.remove(&room);
                 let mut waiting = self.waiting_peers.write().await;
                 waiting.remove(&room);
+                let mut metadata = self.metadata.write().await;
+                metadata.remove(&room);
             }
         }
         Some(room)
@@ -190,5 +193,20 @@ impl RoomManager {
             self.remove_waiting(room_id, peer).await;
         }
         room
+    }
+
+    pub async fn set_metadata(&self, room: &RoomId, data: String) {
+        let mut metadata = self.metadata.write().await;
+        metadata.insert(room.clone(), data);
+    }
+
+    pub async fn get_metadata(&self, room: &RoomId) -> Option<String> {
+        let metadata = self.metadata.read().await;
+        metadata.get(room).cloned()
+    }
+
+    pub async fn clear_metadata(&self, room: &RoomId) {
+        let mut metadata = self.metadata.write().await;
+        metadata.remove(room);
     }
 }
